@@ -198,14 +198,31 @@ Mapper / recon_sfm 共用已实现的标准参数：
 
 独立、局部和全局 BA 共用 Ceres 停止与 CPU 求解控制，迭代预算分别为 100/25/50。
 Mapper 另支持 `ba_local_function_tolerance`、`ba_global_function_tolerance`（默认 0），以及
-`ba_min_num_residuals_for_cpu_multi_threading`（默认 50000），后者同时作用于局部/全局 BA，
-仍受 `Mapper.num_threads` 预算约束。局部求解器按局部窗口规模选择，外部固定观测不抬高该规模。
-注册成功及局部细化后，按 COLMAP 4.0 的 `Mapper.ba_global_frames_ratio` /
-`ba_global_points_ratio`（均为1.1、须大于1）和 `ba_global_frames_freq` /
+`ba_min_num_residuals_for_cpu_multi_threading`，显式设置后同时覆盖局部和全局 BA，
+`ba_local_min_num_residuals_for_cpu_multi_threading` 可单独覆盖局部值。增量 mapper 默认分别在
+局部 12000、全局 50000 个标量残差启用多线程。局部 BA 最多使用 8 线程，并遵守 `Mapper.num_threads`
+给出的线程预算。局部求解器按局部窗口规模选择，外部固定观测不抬高该规模。
+增量 mapper 首轮局部 BA 默认最多 16 次迭代，后续轮次最多 25 次。
+`Mapper.ba_local_first_pass_max_num_iterations` 可单独设置首轮上限，设为 0 时继承
+`Mapper.ba_local_max_num_iterations`。显式设置后者且省略首轮选项时，各轮均使用所设上限。
+增量 mapper 的 `Mapper.ba_local_gradient_tolerance` 和 `Mapper.ba_global_gradient_tolerance`
+分别默认为 1 和 0.1，接受有限非负数。少于 10 张注册图像时，全局 BA 会将配置的梯度阈值除以 10。
+`sparse/ba_solver.tsv` 按求解记录问题构建、Ceres 预处理、优化、残差/Jacobian 和线性求解时间，
+以及实际迭代数、停止原因、迭代上限、实际线程数和 Ceres 线性求解器。残差、Jacobian 和线性求解时间包含在优化阶段内。
+`Mapper.ba_global_max_num_images_direct_sparse_cpu_solver` 控制全局 BA 使用稀疏直接求解的图像数
+上限，默认 1000，须大于稠密求解的上限 50。超过该值时使用迭代 Schur 求解。
+独立 `mapper` 命令的 `Mapper stage times` 日志按秒记录输入读取、相对位姿恢复、建图、点颜色提取、
+模型写出和导出等阶段。缓存命中时只记录本次实际执行的阶段。
+注册成功及局部细化后，按 `Mapper.ba_global_frames_ratio` /
+`ba_global_points_ratio`（增量 mapper 默认均为 1.20、须大于 1，可用 1.10 复现此前增长阈值）和 `ba_global_frames_freq` /
 `ba_global_points_freq`（500/250000、正int32）检查模型增长；任一门限达到时执行全局细化，
 基准计数更新为细化后的模型大小。单相机中一张图像就是一个trivial frame，使用4.0的
 `frames`参数名，不接受旧`images`名称。摘要的`global_ba_growth_refinements`统计增长触发次数，
 `global_ba_refinements`统计全部触发来源累计的BA轮次。停滞恢复与最终细化继续使用同一轮数/变化率控制。
+仍有图像待注册时，增量 mapper 默认每次增长触发最多执行 1 轮全局 BA，可通过
+`Mapper.ba_global_max_growth_refinements` 调整，设为 0 继承完整轮数上限。
+达到增长预算时仍未收敛的次数记为 `global_ba_deferred_growth_refinements`，
+停滞恢复和最后一次细化使用完整预算。
 全局BA摘要使用 `global_ba_first_*` / `global_ba_last_*` 区分首末求解；不同轮次可能使用不同观测，不能直接把跨轮cost变化当作收敛率。`num_observations` / `mean_reprojection_error` / `max_reprojection_error`从最终保存模型计算，独立mapper与组合入口一致。旧含混的 `global_ba_initial_cost` / `global_ba_final_cost`等字段已移除。
 `Mapper.tri_max_transitivity`默认1，`tri_complete_max_transitivity`默认5；均为非负int32，0关闭相应遍历，独立track合并不受补全深度零值影响。
 

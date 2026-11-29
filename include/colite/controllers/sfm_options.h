@@ -19,7 +19,7 @@
 namespace colite::controllers {
 
 inline constexpr const char* kSfmMappingImplementationVersion =
-    "incremental_mapper_v67_opt_in_model_merge";
+    "incremental_mapper_v72_growth_cadence";
 
 inline std::string SfmMappingImplementationKey() {
   return std::string(kSfmMappingImplementationVersion) + ":pose_solver=" +
@@ -98,6 +98,19 @@ inline IncrementalMappingOptions ColmapSfmMappingDefaults() {
   // remain 100/25/50, matching their corresponding COLMAP workflows.
   options.registration_retry_reprojection_error_multiplier = 1.0;
   options.registration_retry_max_reprojection_error_px = 12.0;
+  return options;
+}
+
+inline IncrementalMappingOptions IncrementalMapperCommandDefaults() {
+  auto options = ColmapSfmMappingDefaults();
+  options.mapper.local_bundle_adjustment.solver.gradient_tolerance = 1.0;
+  options.mapper.local_bundle_adjustment.solver.min_num_residuals_for_cpu_multi_threading = 12000;
+  options.mapper.local_bundle_adjustment.solver.max_num_threads = 8;
+  options.mapper.ba_local_first_pass_max_iterations = 16;
+  options.global_bundle_adjustment.solver.gradient_tolerance = 0.1;
+  options.ba_global_frames_ratio = 1.2;
+  options.ba_global_points_ratio = 1.2;
+  options.max_num_growth_global_refinements = 1;
   return options;
 }
 
@@ -289,17 +302,42 @@ inline bool ApplySfmMapperOption(const std::string& name,
     if (number < 0) throw std::invalid_argument(name + " must be non-negative");
     mapper.ba_local_max_refinement_change = number;
   } else if (name == "--Mapper.ba_local_max_num_iterations") mapper.local_bundle_adjustment.max_num_iterations = iterations();
+  else if (name == "--Mapper.ba_local_first_pass_max_num_iterations") {
+    mapper.ba_local_first_pass_max_iterations = SfmInt(value);
+    if (mapper.ba_local_first_pass_max_iterations < 0)
+      throw std::invalid_argument(name + " must be non-negative");
+  }
   else if (name == "--Mapper.ba_global_max_num_iterations") options->global_bundle_adjustment.max_num_iterations = iterations();
+  else if (name == "--Mapper.ba_global_max_num_images_direct_sparse_cpu_solver") {
+    const int limit = SfmInt(value);
+    auto& solver = options->global_bundle_adjustment.solver;
+    if (limit <= solver.max_num_images_direct_dense_cpu_solver) {
+      throw std::invalid_argument(name + " must exceed the dense solver image limit");
+    }
+    solver.max_num_images_direct_sparse_cpu_solver = limit;
+  }
+  else if (name == "--Mapper.ba_local_gradient_tolerance" ||
+           name == "--Mapper.ba_global_gradient_tolerance") {
+    const double number = SfmDouble(value);
+    if (number < 0) throw std::invalid_argument(name + " must be non-negative");
+    auto& solver = name == "--Mapper.ba_local_gradient_tolerance"
+        ? mapper.local_bundle_adjustment.solver
+        : options->global_bundle_adjustment.solver;
+    solver.gradient_tolerance = number;
+  }
   else if (name == "--Mapper.ba_local_function_tolerance" || name == "--Mapper.ba_global_function_tolerance") {
     const double number = SfmDouble(value);
     if (number < 0) throw std::invalid_argument(name + " must be non-negative");
     if (name == "--Mapper.ba_local_function_tolerance") mapper.local_bundle_adjustment.solver.function_tolerance = number;
     else options->global_bundle_adjustment.solver.function_tolerance = number;
-  } else if (name == "--Mapper.ba_min_num_residuals_for_cpu_multi_threading") {
+  } else if (name == "--Mapper.ba_min_num_residuals_for_cpu_multi_threading" ||
+             name == "--Mapper.ba_local_min_num_residuals_for_cpu_multi_threading") {
     const int number = SfmInt(value);
     if (number < 0) throw std::invalid_argument(name + " must be non-negative");
     mapper.local_bundle_adjustment.solver.min_num_residuals_for_cpu_multi_threading = number;
-    options->global_bundle_adjustment.solver.min_num_residuals_for_cpu_multi_threading = number;
+    if (name == "--Mapper.ba_min_num_residuals_for_cpu_multi_threading") {
+      options->global_bundle_adjustment.solver.min_num_residuals_for_cpu_multi_threading = number;
+    }
   }
   else if (name == "--Mapper.ba_global_frames_ratio" || name == "--Mapper.ba_global_points_ratio") {
     const double number = SfmDouble(value);
@@ -312,6 +350,9 @@ inline bool ApplySfmMapperOption(const std::string& name,
     else options->ba_global_points_freq = number;
   }
   else if (name == "--Mapper.ba_global_max_refinements") options->max_num_global_refinements = SfmCount(value);
+  else if (name == "--Mapper.ba_global_max_growth_refinements") {
+    options->max_num_growth_global_refinements = SfmCount(value);
+  }
   else if (name == "--Mapper.ba_global_max_refinement_change") {
     const double number = SfmDouble(value);
     if (number < 0) throw std::invalid_argument(name + " must be non-negative");
@@ -335,10 +376,20 @@ inline bool ApplySfmMapperOption(const std::string& name,
 
 inline void ApplySfmMapperOptions(const std::map<std::string, std::string>& values,
                                   IncrementalMappingOptions* options) {
+  // Establish the shared threshold before applying a local-only override.
+  const auto shared = values.find("--Mapper.ba_min_num_residuals_for_cpu_multi_threading");
+  if (shared != values.end()) {
+    ApplySfmMapperOption(shared->first, shared->second, options);
+  }
   for (const auto& [name, value] : values) {
+    if (shared != values.end() && name == shared->first) continue;
     if (!ApplySfmMapperOption(name, value, options)) {
       throw std::invalid_argument("Unsupported mapper option: " + name);
     }
+  }
+  if (values.count("--Mapper.ba_local_max_num_iterations") &&
+      !values.count("--Mapper.ba_local_first_pass_max_num_iterations")) {
+    options->mapper.ba_local_first_pass_max_iterations = 0;
   }
   const auto& initialization = options->initialization;
   if (initialization.image_id1 != kInvalidImageId &&

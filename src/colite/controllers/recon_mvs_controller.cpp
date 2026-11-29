@@ -22,6 +22,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <ostream>
 #include <set>
 #include <sstream>
@@ -39,7 +40,6 @@
 #include <glog/logging.h>
 
 #include "colite/core/camera.h"
-#include "colite/core/geometry.h"
 #include "colite/core/point2d.h"
 #include "colite/core/point3d.h"
 #include "colite/core/reconstruction.h"
@@ -228,56 +228,111 @@ std::size_t UndistortWorkspaceImages(
   std::filesystem::create_directories(image_output);
   std::ofstream diagnostics(output_path / "images.tsv");
   diagnostics << "image_id\tname\twidth\theight\tvalid_pixel_ratio\n";
-  std::size_t count = 0;
-  for (const ImageId image_id : reconstruction->RegisteredImageIds()) {
-    Image& image = reconstruction->GetImage(image_id);
-    const Camera& original_camera = original_cameras.at(image.camera_id);
-    const std::filesystem::path source_path =
-        image.file_path.empty() ? cli_options.image_path / image.name
-                                : std::filesystem::path(image.file_path);
-    cv::Mat source = cv::imread(source_path.string(), cv::IMREAD_COLOR);
-    if (source.empty()) {
-      throw std::runtime_error("Failed to read image for undistortion: " +
-                               source_path.string());
+  struct ImageJob {
+    ImageId id;
+    std::filesystem::path source;
+    std::filesystem::path destination;
+    double valid_pixel_ratio = 0.0;
+    std::array<double, 3> seconds{};
+  };
+  std::vector<ImageJob> jobs;
+  std::map<CameraId, std::vector<std::size_t>> camera_jobs;
+  std::set<std::filesystem::path> destinations;
+  for (const ImageId id : reconstruction->RegisteredImageIds()) {
+    const Image& image = reconstruction->GetImage(id);
+    const auto destination = (image_output / image.name).lexically_normal();
+    if (!destinations.insert(destination).second) {
+      throw std::invalid_argument("Duplicate output image: " + destination.string());
     }
-    const cv::Size expected_size(static_cast<int>(original_camera.width),
-                                 static_cast<int>(original_camera.height));
-    if (source.size() != expected_size) {
-      cv::resize(source, source, expected_size, 0.0, 0.0, cv::INTER_AREA);
-    }
-    mvs::UndistortedImage undistorted =
-        mvs::UndistortImage(original_camera, source, options);
-    const std::filesystem::path image_output_path = image_output / image.name;
-    std::filesystem::create_directories(image_output_path.parent_path());
-    if (!cv::imwrite(image_output_path.string(), undistorted.image)) {
-      throw std::runtime_error("Failed to write undistorted image: " +
-                               image_output_path.string());
-    }
-    reconstruction->GetCamera(image.camera_id) = undistorted.camera;
-    image.file_path = image_output_path.string();
-    diagnostics << image.id << '\t' << image.name << '\t'
-                << undistorted.camera.width << '\t'
-                << undistorted.camera.height << '\t'
-                << std::setprecision(17) << undistorted.valid_pixel_ratio
-                << '\n';
-    ++count;
+    std::filesystem::create_directories(destination.parent_path());
+    camera_jobs[image.camera_id].push_back(jobs.size());
+    jobs.push_back({id, image.file_path.empty()
+                            ? cli_options.image_path / image.name
+                            : std::filesystem::path(image.file_path),
+                    destination});
   }
-  for (const ImageId image_id : reconstruction->RegisteredImageIds()) {
-    Image& image = reconstruction->GetImage(image_id);
+
+  const auto image_stage_start = ControllerClock::now();
+  const auto elapsed = [](ControllerClock::time_point start) {
+    return std::chrono::duration<double>(ControllerClock::now() - start).count();
+  };
+  std::size_t max_workers = 0;
+  for (const auto& [camera_id, indices] : camera_jobs) {
+    const Camera& source_camera = original_cameras.at(camera_id);
+    const mvs::ImageUndistorter undistorter(source_camera, options);
+    const Camera& target_camera = undistorter.OutputCamera();
+    const cv::Size expected_size(static_cast<int>(source_camera.width),
+                                 static_cast<int>(source_camera.height));
+    // Keep one camera's map resident. Estimate per-worker image/scratch
+    // buffers from the model dimensions before dispatching decode and warp.
+    constexpr double kWorkerImageBudget = 768.0 * 1024 * 1024;
+    const double source_pixels =
+        static_cast<double>(source_camera.width) * source_camera.height;
+    const double target_pixels =
+        static_cast<double>(target_camera.width) * target_camera.height;
+    const double bytes_per_worker = 4.0 * (2 * source_pixels + target_pixels);
+    const auto memory_workers = static_cast<std::size_t>(
+        std::max(1.0, std::floor(kWorkerImageBudget / bytes_per_worker)));
+    const auto workers = std::min({std::max<std::size_t>(1, cli_options.num_threads),
+                                   indices.size(), memory_workers});
+    max_workers = std::max(max_workers, workers);
+    const auto process_image = [&](std::size_t index) {
+      auto& job = jobs[index];
+      auto started = ControllerClock::now();
+      cv::Mat image = cv::imread(job.source.string(), cv::IMREAD_COLOR);
+      if (image.empty()) {
+        throw std::runtime_error("Failed to read image for undistortion: " +
+                                 job.source.string());
+      }
+      job.seconds[0] = elapsed(started);
+      started = ControllerClock::now();
+      if (image.size() != expected_size) {
+        cv::resize(image, image, expected_size, 0.0, 0.0, cv::INTER_AREA);
+      }
+      const cv::Mat warped = undistorter.Warp(image);
+      job.seconds[1] = elapsed(started);
+      started = ControllerClock::now();
+      if (!cv::imwrite(job.destination.string(), warped)) {
+        throw std::runtime_error("Failed to write undistorted image: " +
+                                 job.destination.string());
+      }
+      job.seconds[2] = elapsed(started);
+      job.valid_pixel_ratio = undistorter.ValidPixelRatio();
+    };
+    if (workers == 1) {
+      for (const auto index : indices) process_image(index);
+    } else {
+      cv::parallel_for_(cv::Range(0, static_cast<int>(workers)),
+                        [&](const cv::Range& stripes) {
+        for (int stripe = stripes.start; stripe < stripes.end; ++stripe) {
+          for (std::size_t i = stripe; i < indices.size(); i += workers) {
+            process_image(indices[i]);
+          }
+        }
+      }, static_cast<double>(workers));
+    }
+    reconstruction->GetCamera(camera_id) = target_camera;
+  }
+
+  const double image_wall_seconds = elapsed(image_stage_start);
+  const auto sparse_stage_start = ControllerClock::now();
+  std::array<double, 3> worker_seconds{};
+  for (const auto& job : jobs) {
+    Image& image = reconstruction->GetImage(job.id);
     const Camera& camera = reconstruction->GetCamera(image.camera_id);
     const Camera& original_camera = original_cameras.at(image.camera_id);
+    image.file_path = job.destination.string();
+    diagnostics << image.id << '\t' << image.name << '\t' << camera.width
+                << '\t' << camera.height << '\t' << std::setprecision(17)
+                << job.valid_pixel_ratio << '\n';
+    for (std::size_t phase = 0; phase < worker_seconds.size(); ++phase) {
+      worker_seconds[phase] += job.seconds[phase];
+    }
     for (Point2D& point : image.points2d) {
-      const std::optional<Eigen::Vector2d> undistorted =
-          mvs::UndistortPixel(original_camera, camera, point.xy);
+      // Keep measured observations in the sparse model. MVS depth seeds
+      // project their 3D points separately in BuildSparseDepthMap.
+      const auto undistorted = mvs::UndistortPixel(original_camera, camera, point.xy);
       if (undistorted.has_value()) point.xy = *undistorted;
-      if (!point.HasPoint3D() ||
-          !reconstruction->ExistsPoint3D(point.point3d_id)) {
-        continue;
-      }
-      const std::optional<Eigen::Vector2d> projected = ProjectWorldPoint(
-          camera, *image.cam_from_world,
-          reconstruction->GetPoint3D(point.point3d_id).xyz);
-      if (projected.has_value()) point.xy = *projected;
     }
   }
   WriteColmapReconstruction(output_path / "sparse",
@@ -296,7 +351,13 @@ std::size_t UndistortWorkspaceImages(
     fusion << name << '\n';
   }
   if (!patch_match || !fusion) throw std::runtime_error("Failed to write stereo workspace configuration");
-  return count;
+  LOG(INFO) << "Undistortion: max_image_workers=" << max_workers
+            << " image_wall_seconds=" << image_wall_seconds
+            << " decode_worker_seconds=" << worker_seconds[0]
+            << " warp_worker_seconds=" << worker_seconds[1]
+            << " encode_worker_seconds=" << worker_seconds[2]
+            << " sparse_and_config_seconds=" << elapsed(sparse_stage_start);
+  return jobs.size();
 }
 
 struct PatchMatchSchedulingSummary {

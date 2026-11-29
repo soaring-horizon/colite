@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <exception>
 #include <limits>
 #include <numeric>
 #include <optional>
@@ -16,6 +17,7 @@
 #include <Eigen/SVD>
 
 #include "colite/core/geometry.h"
+#include "colite/core/parallel.h"
 #include "colite/core/ransac.h"
 
 #ifdef COLITE_HAS_POSELIB
@@ -849,14 +851,49 @@ TwoViewGeometry EstimateCalibratedTwoViewGeometry(
 
 std::size_t RecoverMatchGraphRelativePoses(
     const std::map<ImageId, Camera>& cameras_by_image, MatchGraph* graph) {
-  std::size_t recovered = 0;
+  struct RecoveryJob {
+    const Camera* camera1;
+    const Camera* camera2;
+    const FeatureSet* features1;
+    const FeatureSet* features2;
+    TwoViewGeometry* geometry;
+    bool recovered = false;
+    std::exception_ptr error{};
+  };
+  std::vector<RecoveryJob> jobs;
   for (auto& [pair, geometry] : graph->verified_geometries) {
     if (geometry.type == TwoViewGeometry::Type::kRigCalibrated) throw std::invalid_argument("RIG_CALIBRATED mapping requires multi-sensor rig support");
     if (geometry.cam2_from_cam1 && geometry.median_triangulation_angle >= 0.0) continue;
-    const bool had_pose = geometry.cam2_from_cam1.has_value();
     if (geometry.type < TwoViewGeometry::Type::kCalibratedEssential || geometry.type > TwoViewGeometry::Type::kPlanarOrPanoramic || geometry.inlier_matches.empty()) continue;
-    if (EstimateTwoViewGeometryPose(cameras_by_image.at(pair.image_id1), graph->features.at(pair.image_id1),
-        cameras_by_image.at(pair.image_id2), graph->features.at(pair.image_id2), &geometry) && !had_pose) ++recovered;
+    jobs.push_back({&cameras_by_image.at(pair.image_id1),
+                    &cameras_by_image.at(pair.image_id2),
+                    &graph->features.at(pair.image_id1),
+                    &graph->features.at(pair.image_id2), &geometry});
+  }
+  // These pairs share only read-only cameras and features. Capture failures
+  // inside workers so they cannot escape an OpenMP region.
+  const int lanes = static_cast<int>(std::min<std::size_t>(
+      jobs.size(), parallel::getNumThreads()));
+  parallel::parallel_for_(parallel::Range(0, lanes),
+                          [&](const parallel::Range& range) {
+    for (int lane = range.start; lane < range.end; ++lane) {
+      for (std::size_t i = lane; i < jobs.size(); i += lanes) {
+        auto& job = jobs[i];
+        try {
+          const bool had_pose = job.geometry->cam2_from_cam1.has_value();
+          job.recovered = EstimateTwoViewGeometryPose(
+              *job.camera1, *job.features1, *job.camera2, *job.features2,
+              job.geometry) && !had_pose;
+        } catch (...) {
+          job.error = std::current_exception();
+        }
+      }
+    }
+  });
+  std::size_t recovered = 0;
+  for (const auto& job : jobs) {
+    if (job.error) std::rethrow_exception(job.error);
+    recovered += job.recovered;
   }
   return recovered;
 }

@@ -8,6 +8,7 @@
 #if CERES_VERSION_MAJOR > 2 || \
     (CERES_VERSION_MAJOR == 2 && CERES_VERSION_MINOR >= 1)
 #include <ceres/manifold.h>
+#include <ceres/product_manifold.h>
 #else
 #include <ceres/local_parameterization.h>
 #endif
@@ -37,6 +38,40 @@ inline void SetSubsetParameterization(
 #else
   problem->SetParameterization(
       values, new ceres::SubsetParameterization(size, constant_indices));
+#endif
+}
+
+inline void AddRigidPoseParameterBlock(
+    ceres::Problem* problem, double* values, bool constant_rotation,
+    const std::vector<int>& constant_translation) {
+  if (constant_rotation) {
+    std::vector<int> constant_indices{0, 1, 2, 3};
+    for (const int index : constant_translation) {
+      constant_indices.push_back(4 + index);
+    }
+    problem->AddParameterBlock(values, 7);
+    SetSubsetParameterization(problem, values, 7, constant_indices);
+    return;
+  }
+#if CERES_VERSION_MAJOR > 2 || \
+    (CERES_VERSION_MAJOR == 2 && CERES_VERSION_MINOR >= 1)
+  if (constant_translation.empty()) {
+    using PoseManifold = ceres::ProductManifold<ceres::EigenQuaternionManifold,
+                                                ceres::EuclideanManifold<3>>;
+    problem->AddParameterBlock(values, 7, new PoseManifold());
+  } else {
+    using PoseManifold = ceres::ProductManifold<ceres::EigenQuaternionManifold,
+                                                ceres::SubsetManifold>;
+    problem->AddParameterBlock(
+        values, 7, new PoseManifold(ceres::EigenQuaternionManifold(),
+                                    ceres::SubsetManifold(3, constant_translation)));
+  }
+#else
+  ceres::LocalParameterization* translation = constant_translation.empty()
+      ? static_cast<ceres::LocalParameterization*>(new ceres::IdentityParameterization(3))
+      : new ceres::SubsetParameterization(3, constant_translation);
+  problem->AddParameterBlock(values, 7, new ceres::ProductParameterization(
+      new ceres::EigenQuaternionParameterization(), translation));
 #endif
 }
 

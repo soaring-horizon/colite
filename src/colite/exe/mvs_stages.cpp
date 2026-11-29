@@ -36,7 +36,7 @@ int RunMvsStage(const std::vector<std::string>& argv, MvsOptionScope scope,
       spec.outputs = {options.output_path / "images", options.output_path / "sparse",
                       options.output_path / "stereo/patch-match.cfg",
                       options.output_path / "stereo/fusion.cfg"};
-      spec.arguments.push_back("@implementation=image_undistorter_v4");
+      spec.arguments.push_back("@implementation=image_undistorter_v6");
     } else if (scope == MvsOptionScope::kPatchMatch) {
       spec.outputs.push_back(options.output_path / ".colite/photometric_cache.txt");
       for (const char* category : {"depth_maps", "normal_maps"}) {

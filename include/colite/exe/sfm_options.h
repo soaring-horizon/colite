@@ -237,8 +237,13 @@ inline void PrintSfmOptionsHelp(std::ostream& out, SfmOptionScope scope) {
          "abs_pose_min_num_inliers", "abs_pose_min_inlier_ratio", "filter_max_reproj_error",
          "filter_min_tri_angle", "ba_local_num_images", "ba_local_max_num_iterations",
          "ba_global_max_num_iterations", "ba_global_max_refinements", "ba_global_max_refinement_change",
+         "ba_global_max_growth_refinements",
          "ba_local_function_tolerance", "ba_global_function_tolerance",
+         "ba_local_gradient_tolerance", "ba_global_gradient_tolerance",
+         "ba_local_first_pass_max_num_iterations",
+         "ba_local_min_num_residuals_for_cpu_multi_threading",
          "ba_min_num_residuals_for_cpu_multi_threading",
+         "ba_global_max_num_images_direct_sparse_cpu_solver",
          "tri_max_transitivity", "tri_create_max_angle_error",
          "tri_continue_max_angle_error", "tri_merge_max_reproj_error", "tri_complete_max_reproj_error",
          "tri_complete_max_transitivity", "tri_min_angle", "tri_ignore_two_view_tracks"}) {

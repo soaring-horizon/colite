@@ -299,6 +299,7 @@ SparseDepthMap BuildSparseDepthMap(const Reconstruction& reconstruction,
 
   const Image& image = reconstruction.GetImage(image_id);
   const Camera& camera = reconstruction.GetCamera(image.camera_id);
+  if (!camera.VerifyParams()) return depth_map;
   depth_map.width = camera.width;
   depth_map.height = camera.height;
   depth_map.samples.reserve(image.NumPoints3D());
@@ -311,12 +312,14 @@ SparseDepthMap BuildSparseDepthMap(const Reconstruction& reconstruction,
     const Point3D& point3d = reconstruction.GetPoint3D(point2d.point3d_id);
     const Eigen::Vector3d point_camera =
         image.cam_from_world->TransformPoint(point3d.xyz);
-    if (point_camera.z() <= 0.0) {
+    Eigen::Vector2d projected;
+    if (!ProjectPointWithCameraParams(camera.model_id, camera.params.data(),
+                                      point_camera, &projected)) {
       continue;
     }
     depth_map.samples.push_back({point2d.point3d_id,
-                                 point2d.xy.x(),
-                                 point2d.xy.y(),
+                                 projected.x(),
+                                 projected.y(),
                                  point_camera.z()});
   }
 

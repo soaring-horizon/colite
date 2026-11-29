@@ -981,12 +981,18 @@ TEST(SfmWorkspaceTest, MapperWritesAndResumesMultipleSparseModels) {
   options.input_model_path = workspace / "resume_input";
   std::filesystem::copy(workspace / "sparse/models/0", options.input_model_path,
                         std::filesystem::copy_options::recursive);
+  const auto primary_path = workspace / "sparse/models/0";
+  const auto stale_frames = primary_path / "frames.txt";
+  std::ofstream(stale_frames) << "stale COLMAP metadata\n";
   const controllers::MapperControllerSummary resumed =
       controllers::MapperController(options).Run();
   EXPECT_TRUE(resumed.success);
   EXPECT_FALSE(resumed.cache_hit);
   EXPECT_EQ(resumed.num_models, 2U);
   EXPECT_EQ(resumed.num_unregistered_images, 0U);
+  EXPECT_FALSE(std::filesystem::exists(stale_frames));
+  EXPECT_EQ(ReadTextFile(workspace / "sparse" / "points3D.bin"),
+            ReadTextFile(primary_path / "points3D.bin"));
   options.output_path = workspace / "continued_export";
   for (int replay = 0; replay < 2; ++replay) {
     if (replay == 1) {
@@ -1631,6 +1637,16 @@ TEST(SfmCommandExeTest, StandardFrontendAndMapperControlsHaveColmapSemantics) {
   EXPECT_THROW(controllers::ApplySfmMapperOption("--Mapper.ba_global_max_refinement_change", "-1", &refinement), std::invalid_argument);
   EXPECT_DOUBLE_EQ(mapping.ba_global_frames_ratio, 1.1);
   EXPECT_DOUBLE_EQ(mapping.ba_global_points_ratio, 1.1);
+  const auto incremental = controllers::IncrementalMapperCommandDefaults();
+  EXPECT_DOUBLE_EQ(incremental.ba_global_frames_ratio, 1.2);
+  EXPECT_DOUBLE_EQ(incremental.ba_global_points_ratio, 1.2);
+  constexpr const char* kSparseLimit =
+      "--Mapper.ba_global_max_num_images_direct_sparse_cpu_solver";
+  EXPECT_THROW(controllers::ApplySfmMapperOption(kSparseLimit, "50", &refinement),
+               std::invalid_argument);
+  ASSERT_TRUE(controllers::ApplySfmMapperOption(kSparseLimit, "75", &refinement));
+  EXPECT_EQ(refinement.global_bundle_adjustment.solver.max_num_images_direct_sparse_cpu_solver,
+            75);
   EXPECT_EQ(mapping.ba_global_frames_freq, 500U);
   EXPECT_EQ(mapping.ba_global_points_freq, 250000U);
   for (const auto* name : {"--Mapper.ba_global_frames_ratio", "--Mapper.ba_global_points_ratio"}) {

@@ -693,6 +693,13 @@ IncrementalMapperSummary RegisterNextImage(
   const std::size_t max_refinements = options.run_local_bundle_adjustment
       ? options.ba_local_max_refinements : 1;
   for (std::size_t pass = 0; pass < max_refinements; ++pass) {
+    local_ba_options.max_num_iterations =
+        options.local_bundle_adjustment.max_num_iterations;
+    if (pass == 0 && options.ba_local_first_pass_max_iterations > 0) {
+      local_ba_options.max_num_iterations = std::min(
+          local_ba_options.max_num_iterations,
+          options.ba_local_first_pass_max_iterations);
+    }
     ScopedPoint3DChanges refinement_changes(
         options.run_local_bundle_adjustment ? reconstruction : nullptr);
     IncrementalTriangulatorSummary post_ba_tracks;
@@ -701,6 +708,8 @@ IncrementalMapperSummary RegisterNextImage(
       summary.local_bundle_adjustment = AdjustLocalBundle(
           image_id, local_ba_options, reconstruction, &local_ba_scope);
       summary.local_bundle_adjustment_seconds += ElapsedSeconds(stage_start);
+      summary.local_bundle_profiles.push_back(
+          summary.local_bundle_adjustment.profile);
       if (!summary.local_bundle_adjustment.success) {
         summary.message = summary.local_bundle_adjustment.message;
         return summary;
@@ -879,6 +888,7 @@ IncrementalMappingSummary RunIncrementalMapping(
     return summary;
   }
   if (options.mapper.ba_local_max_refinements == 0 ||
+      options.mapper.ba_local_first_pass_max_iterations < 0 ||
       !std::isfinite(options.mapper.ba_local_max_refinement_change) ||
       options.mapper.ba_local_max_refinement_change < 0.0) {
     summary.message = "Invalid local refinement limit or change threshold";
@@ -948,7 +958,15 @@ IncrementalMappingSummary RunIncrementalMapping(
   const auto& completion_options = options.mapper.triangulation;
   std::set<refinement_internal::ObservationKey> previously_removed;
   const bool trace_refinement = options.collect_refinement_diagnostics || VLOG_IS_ON(1);
-  const auto refine_global = [&]() -> bool {
+  const std::size_t full_refinement_budget = options.run_final_global_bundle_adjustment
+      ? options.max_num_global_refinements
+      : std::min<std::size_t>(1, options.max_num_global_refinements);
+  const std::size_t growth_refinement_budget =
+      options.max_num_growth_global_refinements == 0 ? full_refinement_budget
+          : std::min(full_refinement_budget, options.max_num_growth_global_refinements);
+  const std::size_t candidate_images = options.allowed_image_ids.empty()
+      ? reconstruction->Images().size() : options.allowed_image_ids.size();
+  const auto refine_global = [&](std::size_t max_refinements) -> bool {
     ReleaseUnusedMemory();
     if (options.run_global_track_completion &&
         reconstruction->RegisteredImageIds().size() >= 2) {
@@ -980,14 +998,11 @@ IncrementalMappingSummary RunIncrementalMapping(
       }
       return count;
     };
-    const std::size_t max_refinements = options.run_final_global_bundle_adjustment
-        ? options.max_num_global_refinements
-        : std::min<std::size_t>(1, options.max_num_global_refinements);
     if (options.run_global_bundle_adjustment &&
         reconstruction->RegisteredImageIds().size() >= 2) {
+      std::size_t observations_before = count_observations();
       for (std::size_t pass = 0; pass < max_refinements &&
            !reconstruction->Points3D().empty(); ++pass) {
-        const auto observations_before = count_observations();
         GlobalRefinementDiagnostics row;
         row.iteration = summary.num_global_refinements + 1;
         row.observations_before = observations_before;
@@ -998,6 +1013,7 @@ IncrementalMappingSummary RunIncrementalMapping(
         FilterObservationsWithNegativeDepth(reconstruction);
         const auto ba = AdjustGlobalBundle(MappingGlobalBundleOptions(options, *reconstruction),
                                           reconstruction);
+        row.bundle_profile = ba.profile;
         if (summary.num_global_refinements == 0) {
           summary.global_bundle_adjustment = ba;
           summary.global_bundle_adjustment_seconds += ElapsedSeconds(stage_start);
@@ -1047,10 +1063,10 @@ IncrementalMappingSummary RunIncrementalMapping(
           summary.global_track_completion_seconds += guided_seconds;
         }
         row.observations_after_completion = count_observations();
+        row.observations_after_filter = row.observations_after_completion;
         const auto completed_state = trace_refinement ? refinement_internal::Capture(*reconstruction)
                                                      : refinement_internal::Snapshot{};
         if (options.run_global_observation_filter) {
-          const auto observations_before_filter = count_observations();
           stage_start = MappingClock::now();
           const auto filtered = FilterObservationsAndPoints(
               options.global_observation_filter, reconstruction);
@@ -1059,8 +1075,10 @@ IncrementalMappingSummary RunIncrementalMapping(
           summary.global_observation_filter.num_removed_points += filtered.num_removed_points;
           summary.global_observation_filter.success = filtered.success;
           summary.global_observation_filter.message = filtered.message;
-          changed_observations += observations_before_filter - count_observations();
-          row.filtered_observations = observations_before_filter - count_observations();
+          row.observations_after_filter = count_observations();
+          row.filtered_observations =
+              row.observations_after_completion - row.observations_after_filter;
+          changed_observations += row.filtered_observations;
           row.removed_reprojection_observations = filtered.num_reprojection_observations;
           row.removed_invalid_observations = filtered.num_invalid_observations;
           row.removed_short_track_points = filtered.num_short_track_points;
@@ -1072,7 +1090,6 @@ IncrementalMappingSummary RunIncrementalMapping(
         }
         summary.last_global_refinement_change = observations_before == 0 ? 0.0 :
             static_cast<double>(changed_observations) / observations_before;
-        row.observations_after_filter = count_observations();
         row.event_change_ratio = summary.last_global_refinement_change;
         if (trace_refinement) {
           refinement_internal::Record(before_state, ba_state, completed_state,
@@ -1081,6 +1098,7 @@ IncrementalMappingSummary RunIncrementalMapping(
               options.global_observation_filter.max_reprojection_error_px);
         }
         summary.global_refinement_diagnostics.push_back(row);
+        observations_before = row.observations_after_filter;
         // Newly completed/merged tracks and removed outliers change the BA
         // objective. Refine it again until the observation set stabilizes.
         if (summary.last_global_refinement_change < options.global_refinement_change) break;
@@ -1113,6 +1131,7 @@ IncrementalMappingSummary RunIncrementalMapping(
   std::size_t previous_global_points = reconstruction->Points3D().size();
   bool recovery_attempted = false;
   bool refined_since_registration = false;
+  bool deferred_global_refinement = false;
   while (summary.registrations.size() < options.max_num_registrations) {
     const auto candidate_start = MappingClock::now();
     const auto candidates = CollectImageCandidates(
@@ -1151,7 +1170,17 @@ IncrementalMappingSummary RunIncrementalMapping(
           points >= options.ba_global_points_ratio * previous_global_points ||
           (points >= previous_global_points && points - previous_global_points >= options.ba_global_points_freq);
       if (grew && options.run_global_bundle_adjustment && options.max_num_global_refinements > 0 && points > 0) {
-        if (!refine_global()) return summary;
+        const auto budget = images < candidate_images
+            ? growth_refinement_budget : full_refinement_budget;
+        const auto passes_before = summary.num_global_refinements;
+        if (!refine_global(budget)) return summary;
+        deferred_global_refinement =
+            budget < full_refinement_budget &&
+            summary.num_global_refinements - passes_before == budget &&
+            summary.last_global_refinement_change >= options.global_refinement_change;
+        if (deferred_global_refinement) {
+          ++summary.num_deferred_growth_global_refinements;
+        }
         ++summary.num_growth_global_refinements;
         previous_global_images = reconstruction->RegisteredImageIds().size();
         previous_global_points = reconstruction->Points3D().size();
@@ -1196,11 +1225,15 @@ IncrementalMappingSummary RunIncrementalMapping(
     LOG(INFO) << "Registration stalled: refining "
               << reconstruction->RegisteredImageIds().size()
               << " registered images before retry";
-    if (!refine_global()) return summary;
+    if (!refine_global(full_refinement_budget)) return summary;
+    deferred_global_refinement = false;
     recovery_attempted = true;
     refined_since_registration = true;
   }
-  if (!refined_since_registration && !refine_global()) return summary;
+  if ((!refined_since_registration || deferred_global_refinement) &&
+      !refine_global(full_refinement_budget)) {
+    return summary;
+  }
   summary.num_registered_images = reconstruction->RegisteredImageIds().size();
   summary.num_points3d = reconstruction->Points3D().size();
   summary.success = summary.num_registered_images >= 2;

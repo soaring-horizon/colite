@@ -363,6 +363,7 @@ void ValidateOptions(const ReconSfmCliOptions& options) {
     for (const auto& [name, value] : options.mapper_options) {
       (void)value;
       if (name.rfind("--Mapper.tri_", 0) != 0 && name != "--Mapper.ba_global_max_num_iterations" &&
+          name != "--Mapper.ba_global_max_num_images_direct_sparse_cpu_solver" &&
           name != "--Mapper.ba_global_function_tolerance" &&
           name != "--Mapper.ba_min_num_residuals_for_cpu_multi_threading" &&
           name != "--Mapper.num_threads") {

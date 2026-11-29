@@ -44,6 +44,15 @@ void RescaleCamera(double scale, Camera* camera) {
   camera->params[3] *= scale_y;
 }
 
+void CheckSourceImage(const cv::Mat& image, cv::Size expected_size) {
+  if (image.empty() || image.depth() != CV_8U ||
+      (image.channels() != 1 && image.channels() != 3) ||
+      image.size() != expected_size) {
+    throw std::invalid_argument(
+        "Undistortion requires a matching 8-bit grayscale or BGR image.");
+  }
+}
+
 }  // namespace
 
 bool ImageUndistortionOptions::Check() const {
@@ -180,79 +189,102 @@ std::optional<Eigen::Vector2d> UndistortPixel(
   return output;
 }
 
-UndistortedImage UndistortImage(const Camera& camera,
-                                const cv::Mat& image,
-                                const ImageUndistortionOptions& options) {
-  if (image.empty() || image.depth() != CV_8U ||
-      (image.channels() != 1 && image.channels() != 3) ||
-      image.cols != static_cast<int>(camera.width) ||
-      image.rows != static_cast<int>(camera.height)) {
-    throw std::invalid_argument(
-        "Undistortion requires a matching 8-bit grayscale or BGR image.");
+ImageUndistorter::ImageUndistorter(const Camera& camera,
+                                   const ImageUndistortionOptions& options)
+    : camera_(ComputeUndistortedCamera(camera, options)),
+      source_size_(static_cast<int>(camera.width),
+                   static_cast<int>(camera.height)) {
+  const cv::Size output_size(static_cast<int>(camera_.width),
+                             static_cast<int>(camera_.height));
+  if (GetCameraModelSpec(camera.model_id).distortion_idxs.empty()) {
+    // Both pinhole models differ from the output only by per-axis scaling.
+    valid_mask_ = cv::Mat(output_size, CV_8UC1, cv::Scalar(255));
+    return;
   }
-  UndistortedImage result;
-  result.camera = ComputeUndistortedCamera(camera, options);
-  // Match COLMAP's anti-aliasing path: warp at the distorted source
-  // resolution first and only then downsample to the requested output size.
-  Camera warp_camera = result.camera;
-  const double warp_scale_x =
-      static_cast<double>(camera.width) / result.camera.width;
-  const double warp_scale_y =
-      static_cast<double>(camera.height) / result.camera.height;
-  warp_camera.width = camera.width;
-  warp_camera.height = camera.height;
-  warp_camera.params[0] *= warp_scale_x;
-  warp_camera.params[1] *= warp_scale_y;
-  warp_camera.params[2] *= warp_scale_x;
-  warp_camera.params[3] *= warp_scale_y;
 
-  cv::Mat map_x(static_cast<int>(camera.height),
-                static_cast<int>(camera.width), CV_32FC1);
-  cv::Mat map_y(map_x.size(), CV_32FC1);
-  cv::Mat warp_valid_mask(map_x.size(), CV_8UC1, cv::Scalar(0));
-  for (int y = 0; y < map_x.rows; ++y) {
-    for (int x = 0; x < map_x.cols; ++x) {
-      const Eigen::Vector3d ray(
-          (x + 0.5 - warp_camera.params[2]) / warp_camera.params[0],
-          (y + 0.5 - warp_camera.params[3]) / warp_camera.params[1], 1.0);
-      Eigen::Vector2d source_pixel(-1.0, -1.0);
-      try {
-        source_pixel = ProjectPoint(camera, ray);
-      } catch (const std::exception&) {
-      }
-      // COLMAP camera coordinates use pixel centers at (0.5, 0.5), while
-      // OpenCV remap indexes the first sample at (0, 0).
-      map_x.at<float>(y, x) = static_cast<float>(source_pixel.x() - 0.5);
-      map_y.at<float>(y, x) = static_cast<float>(source_pixel.y() - 0.5);
-      if (source_pixel.allFinite() && source_pixel.x() >= 0.5 &&
-          source_pixel.y() >= 0.5 && source_pixel.x() <= image.cols - 0.5 &&
-          source_pixel.y() <= image.rows - 0.5) {
-        warp_valid_mask.at<std::uint8_t>(y, x) = 255;
+  // Direct bilinear warping serves modest downscales. Keep the area filter
+  // for larger reductions where one bilinear sample aliases fine detail.
+  Camera warp_camera = camera_;
+  if (camera_.width < 0.5 * camera.width ||
+      camera_.height < 0.5 * camera.height) {
+    const double warp_scale_x =
+        static_cast<double>(camera.width) / camera_.width;
+    const double warp_scale_y =
+        static_cast<double>(camera.height) / camera_.height;
+    warp_camera.width = camera.width;
+    warp_camera.height = camera.height;
+    warp_camera.params[0] *= warp_scale_x;
+    warp_camera.params[1] *= warp_scale_y;
+    warp_camera.params[2] *= warp_scale_x;
+    warp_camera.params[3] *= warp_scale_y;
+  }
+
+  const cv::Size warp_size(static_cast<int>(warp_camera.width),
+                           static_cast<int>(warp_camera.height));
+  map_x_.create(warp_size, CV_32FC1);
+  map_y_.create(warp_size, CV_32FC1);
+  cv::Mat warp_valid_mask(warp_size, CV_8UC1);
+  cv::parallel_for_(cv::Range(0, warp_size.height), [&](const cv::Range& rows) {
+    for (int y = rows.start; y < rows.end; ++y) {
+      float* row_x = map_x_.ptr<float>(y);
+      float* row_y = map_y_.ptr<float>(y);
+      auto* valid = warp_valid_mask.ptr<std::uint8_t>(y);
+      const double ray_y = (y + 0.5 - warp_camera.params[3]) / warp_camera.params[1];
+      for (int x = 0; x < warp_size.width; ++x) {
+        const Eigen::Vector3d ray(
+            (x + 0.5 - warp_camera.params[2]) / warp_camera.params[0], ray_y, 1.0);
+        Eigen::Vector2d pixel;
+        const bool projected = ProjectPointWithCameraParams(
+            camera.model_id, camera.params.data(), ray, &pixel);
+        // Shift from COLMAP pixel centers to OpenCV sample indices.
+        row_x[x] = projected ? static_cast<float>(pixel.x() - 0.5) : -1.5f;
+        row_y[x] = projected ? static_cast<float>(pixel.y() - 0.5) : -1.5f;
+        valid[x] = projected && pixel.x() >= 0.5 && pixel.y() >= 0.5 &&
+                   pixel.x() <= source_size_.width - 0.5 &&
+                   pixel.y() <= source_size_.height - 0.5 ? 255 : 0;
       }
     }
-  }
-  cv::Mat warped_image;
-  cv::remap(image, warped_image, map_x, map_y, cv::INTER_LINEAR,
-            cv::BORDER_CONSTANT, cv::Scalar::all(0));
-  const cv::Size output_size(static_cast<int>(result.camera.width),
-                             static_cast<int>(result.camera.height));
-  if (warped_image.size() == output_size) {
-    result.image = std::move(warped_image);
-    result.valid_mask = std::move(warp_valid_mask);
+  });
+
+  if (output_size == warp_size) {
+    valid_mask_ = std::move(warp_valid_mask);
   } else {
-    cv::resize(warped_image, result.image, output_size, 0.0, 0.0,
-               cv::INTER_AREA);
-    cv::resize(warp_valid_mask, result.valid_mask, output_size, 0.0, 0.0,
+    cv::resize(warp_valid_mask, valid_mask_, output_size, 0.0, 0.0,
                cv::INTER_NEAREST);
   }
-  const std::size_t valid_pixels =
-      static_cast<std::size_t>(cv::countNonZero(result.valid_mask));
-  result.valid_pixel_ratio =
-      result.valid_mask.total() == 0
-          ? 0.0
-          : static_cast<double>(valid_pixels) /
-                static_cast<double>(result.valid_mask.total());
+  valid_pixel_ratio_ = static_cast<double>(cv::countNonZero(valid_mask_)) /
+                       static_cast<double>(valid_mask_.total());
+}
+
+cv::Mat ImageUndistorter::Warp(const cv::Mat& image) const {
+  CheckSourceImage(image, source_size_);
+  cv::Mat result;
+  if (map_x_.empty()) {
+    if (source_size_ == valid_mask_.size()) {
+      result = image.clone();
+    } else {
+      cv::resize(image, result, valid_mask_.size(), 0.0, 0.0, cv::INTER_AREA);
+    }
+  } else {
+    cv::remap(image, result, map_x_, map_y_, cv::INTER_LINEAR,
+              cv::BORDER_CONSTANT, cv::Scalar::all(0));
+    if (result.size() != valid_mask_.size()) {
+      cv::resize(result, result, valid_mask_.size(), 0.0, 0.0, cv::INTER_AREA);
+    }
+  }
   return result;
+}
+
+UndistortedImage ImageUndistorter::Run(const cv::Mat& image) const {
+  return {camera_, Warp(image), valid_mask_.clone(), valid_pixel_ratio_};
+}
+
+UndistortedImage UndistortImage(const Camera& camera,
+                               const cv::Mat& image,
+                               const ImageUndistortionOptions& options) {
+  CheckSourceImage(image, {static_cast<int>(camera.width),
+                           static_cast<int>(camera.height)});
+  return ImageUndistorter(camera, options).Run(image);
 }
 
 }  // namespace colite::mvs

@@ -1,5 +1,6 @@
 #include "colite/exe/recon_mvs.h"
 #include "colite/exe/mvs_stages.h"
+#include "colite/io/sfm_workspace.h"
 #include "colite/mvs/dense_map.h"
 #include "colite/mvs/patch_match.h"
 #include "colite/mvs/meshing.h"
@@ -1347,6 +1348,13 @@ TEST(ReconMvsExeTest, WritesUndistortedWorkspaceWhenRequested) {
   std::filesystem::remove_all(root);
   WriteSmallColmapTextModel(model_path);
   WriteSmallImages(image_path);
+  {
+    std::ofstream images(model_path / "images.txt");
+    images << "1 1 0 0 0 0 0 0 1 image1.jpg\n"
+              "51 40 1 52.5 40 2 25 20 -1\n"
+              "2 1 0 0 0 0 0 0 1 image2.jpg\n"
+              "50 40 1 52.5 40 2\n";
+  }
 
   std::ostringstream out;
   std::ostringstream err;
@@ -1381,6 +1389,17 @@ TEST(ReconMvsExeTest, WritesUndistortedWorkspaceWhenRequested) {
             std::string::npos);
   EXPECT_TRUE(std::filesystem::exists(output_path / "stereo" / "depth_maps" /
                                       "image1.jpg.init.bin"));
+  const auto saved = ReadColmapReconstruction(
+      output_path / "sparse", ColmapModelFormat::kBinary);
+  const auto& observations = saved.GetImage(1).points2d;
+  ASSERT_EQ(observations.size(), 3);
+  EXPECT_EQ(observations[0].point3d_id, 1);
+  EXPECT_NEAR(observations[0].xy.x(), 51.0 * 64 / 100, 1e-12);
+  EXPECT_FALSE(observations[2].HasPoint3D());
+  EXPECT_NEAR(observations[2].xy.x(), 25.0 * 64 / 100, 1e-12);
+  const auto depth = mvs::BuildSparseDepthMap(saved, 1);
+  ASSERT_EQ(depth.samples.size(), 2);
+  EXPECT_NEAR(depth.samples[0].x, 50.0 * 64 / 100, 1e-12);
   std::filesystem::remove_all(root);
 }
 

@@ -1158,6 +1158,9 @@ TEST(IncrementalMapperTest, SchedulesGlobalRefinementFromFrameAndPointGrowth) {
   struct Case {
     double frames_ratio, points_ratio;
     std::size_t frames_freq, points_freq, seed_points, expected;
+    std::size_t growth_budget = 0;
+    std::size_t registration_limit = 2;
+    std::size_t expected_passes = 0;
   };
   const std::vector<Case> cases = {
       {1.5, 100, 1000, 1000, 40, 1},  // equality at 3 frames, then reset
@@ -1169,6 +1172,9 @@ TEST(IncrementalMapperTest, SchedulesGlobalRefinementFromFrameAndPointGrowth) {
       {100, 1.34, 1000, 1000, 30, 0},
       {100, 100, 1000, 10, 30, 1},
       {100, 100, 1000, 11, 30, 0},
+      // Stop after the capped growth pass while one image is still pending.
+      // A full final refinement still runs when registration is stopped.
+      {100, 100, 1, 1000, 40, 1, 1, 1, 4},
   };
   for (std::size_t case_idx = 0; case_idx < cases.size(); ++case_idx) {
     SCOPED_TRACE(case_idx);
@@ -1202,7 +1208,7 @@ TEST(IncrementalMapperTest, SchedulesGlobalRefinementFromFrameAndPointGrowth) {
       model.AddPoint3D(points[i], track);
     }
     IncrementalMappingOptions options;
-    options.max_num_registrations = 2;
+    options.max_num_registrations = test.registration_limit;
     options.run_global_track_completion = false;
     options.run_pose_guided_track_completion = false;
     options.run_global_observation_filter = false;
@@ -1216,11 +1222,20 @@ TEST(IncrementalMapperTest, SchedulesGlobalRefinementFromFrameAndPointGrowth) {
     options.ba_global_points_ratio = test.points_ratio;
     options.ba_global_frames_freq = test.frames_freq;
     options.ba_global_points_freq = test.points_freq;
+    if (test.growth_budget > 0) {
+      options.max_num_growth_global_refinements = test.growth_budget;
+      options.max_num_global_refinements = 3;
+      options.global_refinement_change = 0.0;
+    }
     const auto summary = RunIncrementalMapping(graph, options, &model);
     ASSERT_TRUE(summary.success) << summary.message;
-    EXPECT_EQ(model.RegisteredImageIds().size(), 4U);
+    EXPECT_EQ(model.RegisteredImageIds().size(), 2 + test.registration_limit);
     EXPECT_EQ(model.Points3D().size(), points.size());
     EXPECT_EQ(summary.num_growth_global_refinements, test.expected);
+    if (test.growth_budget > 0) {
+      EXPECT_EQ(summary.num_global_refinements, test.expected_passes);
+      EXPECT_EQ(summary.num_deferred_growth_global_refinements, 1U);
+    }
   }
 }
 

@@ -34,6 +34,7 @@ struct LocalBundleAdjustmentOptions {
 
 struct LocalBundleAdjustmentSummary {
   bool success = false;
+  BundleAdjustmentProfile profile;
   std::string linear_solver_type;
   std::string requested_linear_solver_type;
   int solver_num_threads = 0;

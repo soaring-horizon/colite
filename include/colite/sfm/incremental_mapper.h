@@ -31,6 +31,7 @@ struct IncrementalMapperOptions {
   bool run_local_bundle_adjustment = true;
   // COLMAP iterative local BA: robust first pass, quadratic later passes.
   std::size_t ba_local_max_refinements = 2;
+  int ba_local_first_pass_max_iterations = 0;  // Inherit the local cap at zero.
   double ba_local_max_refinement_change = 0.001;
   bool run_local_retriangulation_filter = true;
   bool run_observation_filter = true;
@@ -60,6 +61,7 @@ struct IncrementalMapperSummary {
   IncrementalTriangulatorSummary triangulation;
   IncrementalTriangulatorSummary local_retriangulation;
   LocalBundleAdjustmentSummary local_bundle_adjustment;
+  std::vector<BundleAdjustmentProfile> local_bundle_profiles;
   std::size_t num_local_refinements = 0;
   double last_local_refinement_change = 0.0;
   ObservationFilterSummary observation_filter;
@@ -98,6 +100,8 @@ struct IncrementalMappingOptions {
   bool run_final_global_bundle_adjustment = true;
   // COLMAP's ba_global_max_refinements / ba_global_max_refinement_change.
   std::size_t max_num_global_refinements = 5;
+  // Zero inherits the full budget. Only applies while images remain to register.
+  std::size_t max_num_growth_global_refinements = 0;
   double global_refinement_change = 0.0005;
   // Single-camera images are trivial one-image frames. Follow COLMAP 4's
   // growth-triggered global refinement after successful registration.
@@ -142,6 +146,7 @@ struct GlobalRefinementObservationChange {
 
 struct GlobalRefinementDiagnostics {
   std::size_t iteration = 0;
+  BundleAdjustmentProfile bundle_profile;
   bool traced = false;
   std::size_t observations_before = 0;
   std::size_t observations_after_completion = 0;
@@ -200,6 +205,7 @@ struct IncrementalMappingSummary {
   GlobalBundleAdjustmentSummary final_global_bundle_adjustment;
   std::size_t num_global_refinements = 0;
   std::size_t num_growth_global_refinements = 0;
+  std::size_t num_deferred_growth_global_refinements = 0;
   std::size_t num_registration_recovery_attempts = 0;
   std::size_t num_registration_recovery_successes = 0;
   int num_global_ba_invalid_steps = 0;

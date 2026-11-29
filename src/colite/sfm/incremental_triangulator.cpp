@@ -468,21 +468,22 @@ bool IsUsableObservation(const ObservationKey& observation,
   return observation.second < image.points2d.size();
 }
 
-std::vector<ObservationKey> CollectTransitiveCorrespondences(
+void CollectTransitiveCorrespondences(
     const ObservationKey& reference,
     const CorrespondenceAdjacency& adjacency,
     std::size_t max_transitivity,
     const Reconstruction& reconstruction,
     const std::unordered_map<ImageId, const Image*>& usable_images,
-    bool reference_has_point3d) {
-  std::vector<ObservationKey> correspondences;
+    bool reference_has_point3d,
+    std::vector<ObservationKey>& correspondences) {
+  correspondences.clear();
   if (max_transitivity == 1) {
     // The default creation policy needs only direct neighbors. Preserve their
     // order and uniqueness without allocating a tree and two BFS frontiers
     // for every feature on every local retriangulation pass.
     const auto neighbors = adjacency.Find(reference);
-    if (!neighbors) return correspondences;
-    correspondences.reserve(neighbors->size());
+    if (!neighbors) return;
+    correspondences.reserve(neighbors->size() + 1);
     for (const auto& target : *neighbors) {
       const auto image_it = usable_images.find(target.first);
       if (image_it == usable_images.end() ||
@@ -500,7 +501,7 @@ std::vector<ObservationKey> CollectTransitiveCorrespondences(
     if (reference_has_point3d && correspondences.size() < 2) {
       correspondences.clear();
     }
-    return correspondences;
+    return;
   }
   std::vector<ObservationKey> frontier{reference};
   std::set<ObservationKey> visited{reference};
@@ -524,24 +525,16 @@ std::vector<ObservationKey> CollectTransitiveCorrespondences(
     }
     frontier = std::move(next_frontier);
   }
-  return correspondences;
 }
 
-double AngularErrorDegrees(const ObservationKey& observation,
-                           const Eigen::Vector3d& xyz,
-                           const Reconstruction& reconstruction) {
-  if (!IsUsableObservation(observation, reconstruction)) {
-    return std::numeric_limits<double>::infinity();
-  }
-  const Image& image = reconstruction.GetImage(observation.first);
-  const Camera& camera = reconstruction.GetCamera(image.camera_id);
+double AngularErrorDegrees(const Pose3& camera_pose,
+                           const std::optional<Eigen::Vector3d>& bearing,
+                           const Eigen::Vector3d& xyz) {
   const Eigen::Vector3d point_camera =
-      image.cam_from_world->TransformPoint(xyz);
-  if (point_camera.z() <= 0.0 || !IsFinitePoint(point_camera)) {
+      camera_pose.TransformPoint(xyz);
+  if (!bearing || point_camera.z() <= 0.0 || !IsFinitePoint(point_camera)) {
     return std::numeric_limits<double>::infinity();
   }
-  const auto bearing = TryPixelToBearing(camera, image.points2d[observation.second].xy);
-  if (!bearing) return std::numeric_limits<double>::infinity();
   const double cosine = std::clamp(
       bearing->dot(point_camera.normalized()), -1.0, 1.0);
   constexpr double kRadiansToDegrees = 180.0 / 3.14159265358979323846;
@@ -779,47 +772,43 @@ CreateTrackSummary CreatePointsFromCorrespondences(
     const std::vector<ObservationKey>& correspondences,
     const CorrespondenceAdjacency& adjacency,
     const IncrementalTriangulatorOptions& options,
-    Reconstruction* reconstruction) {
-  std::vector<ObservationKey> candidates;
-  candidates.reserve(correspondences.size());
-  for (const ObservationKey& observation : correspondences) {
-    if (!IsUsableObservation(observation, *reconstruction)) {
-      continue;
+    Reconstruction* reconstruction,
+    std::vector<ObservationKey>& candidates) {
+  CreateTrackSummary summary;
+  constexpr std::size_t kMinRemainingTrackLength = 3;
+  while (true) {
+    // The caller supplies pose- and index-checked observations. Point edits
+    // change assignment only, so refresh that part for each remaining track.
+    candidates.clear();
+    candidates.reserve(correspondences.size());
+    for (const ObservationKey& observation : correspondences) {
+      const Image& image = reconstruction->GetImage(observation.first);
+      if (!image.points2d[observation.second].HasPoint3D()) {
+        candidates.push_back(observation);
+      }
     }
-    const Image& image = reconstruction->GetImage(observation.first);
-    if (!image.points2d[observation.second].HasPoint3D()) {
-      candidates.push_back(observation);
+    if (candidates.size() < 2 ||
+        (options.ignore_two_view_tracks && candidates.size() == 2 &&
+         adjacency.IsTwoViewObservation(candidates.front()))) {
+      break;
     }
-  }
-  if (candidates.size() < 2 ||
-      (options.ignore_two_view_tracks && candidates.size() == 2 &&
-       adjacency.IsTwoViewObservation(candidates.front()))) {
-    return {};
-  }
 
-  const std::optional<RobustTrackEstimate> estimate =
-      EstimateRobustTrack(candidates, options, *reconstruction);
-  if (!estimate) {
-    return {};
-  }
-  Track track;
-  for (std::size_t index = 0; index < candidates.size(); ++index) {
-    if (estimate->inlier_mask[index]) {
-      track.AddElement(candidates[index].first, candidates[index].second);
+    const std::optional<RobustTrackEstimate> estimate =
+        EstimateRobustTrack(candidates, options, *reconstruction);
+    if (!estimate) break;
+    Track track;
+    for (std::size_t index = 0; index < candidates.size(); ++index) {
+      if (estimate->inlier_mask[index]) {
+        track.AddElement(candidates[index].first, candidates[index].second);
+      }
     }
-  }
-  ObservationManager observation_manager(reconstruction);
-  if (!observation_manager.AddPoint3D(estimate->xyz, track).has_value()) {
-    return {};
-  }
-
-  CreateTrackSummary summary{1, track.Length()};
-  constexpr std::size_t kMinRecursiveTrackLength = 3;
-  if (candidates.size() - track.Length() >= kMinRecursiveTrackLength) {
-    const CreateTrackSummary recursive = CreatePointsFromCorrespondences(
-        correspondences, adjacency, options, reconstruction);
-    summary.num_points += recursive.num_points;
-    summary.num_observations += recursive.num_observations;
+    ObservationManager observation_manager(reconstruction);
+    if (!observation_manager.AddPoint3D(estimate->xyz, track).has_value()) {
+      break;
+    }
+    ++summary.num_points;
+    summary.num_observations += track.Length();
+    if (candidates.size() - track.Length() < kMinRemainingTrackLength) break;
   }
   return summary;
 }
@@ -829,21 +818,12 @@ bool ContinueObservationAngular(
     const std::vector<ObservationKey>& correspondences,
     const IncrementalTriangulatorOptions& options,
     Reconstruction* reconstruction) {
-  if (!IsUsableObservation(reference, *reconstruction)) {
-    return false;
-  }
-  Image& reference_image = reconstruction->GetImage(reference.first);
-  if (reference_image.points2d[reference.second].HasPoint3D()) {
-    return false;
-  }
-
+  const Image& reference_image = reconstruction->GetImage(reference.first);
   Point3DId best_point3d_id = kInvalidPoint3DId;
   double best_error = std::numeric_limits<double>::infinity();
   std::set<Point3DId> tested_point_ids;
+  std::optional<Eigen::Vector3d> bearing;
   for (const ObservationKey& correspondence : correspondences) {
-    if (!IsUsableObservation(correspondence, *reconstruction)) {
-      continue;
-    }
     const Point2D& point2d = reconstruction->GetImage(correspondence.first)
                                  .points2d[correspondence.second];
     if (!point2d.HasPoint3D() ||
@@ -851,9 +831,13 @@ bool ContinueObservationAngular(
         !tested_point_ids.insert(point2d.point3d_id).second) {
       continue;
     }
+    if (tested_point_ids.size() == 1) {
+      bearing = TryPixelToBearing(reconstruction->GetCamera(reference_image.camera_id),
+                                  reference_image.points2d[reference.second].xy);
+    }
     const double error = AngularErrorDegrees(
-        reference, reconstruction->GetPoint3D(point2d.point3d_id).xyz,
-        *reconstruction);
+        *reference_image.cam_from_world, bearing,
+        reconstruction->GetPoint3D(point2d.point3d_id).xyz);
     if (error < best_error ||
         (error == best_error && point2d.point3d_id < best_point3d_id)) {
       best_error = error;
@@ -1315,36 +1299,27 @@ IncrementalTriangulatorSummary TriangulateRegisteredImage(
       usable_images.emplace(id, &reconstruction->GetImage(id));
     }
   }
+  std::vector<ObservationKey> correspondences;
+  std::vector<ObservationKey> candidates;
   for (Point2DIdx point2d_idx = 0;
        point2d_idx < reference_image.points2d.size(); ++point2d_idx) {
     const ObservationKey reference{image_id, point2d_idx};
-    std::vector<ObservationKey> correspondences =
-        CollectTransitiveCorrespondences(reference, adjacency,
-                                         options.max_transitivity,
-                                         *reconstruction, usable_images,
-                                         reference_image.points2d[point2d_idx].HasPoint3D());
+    const bool has_point = reference_image.points2d[point2d_idx].HasPoint3D();
+    CollectTransitiveCorrespondences(reference, adjacency, options.max_transitivity,
+                                     *reconstruction, usable_images, has_point,
+                                     correspondences);
     if (correspondences.empty()) {
       continue;
     }
 
-    bool has_triangulated_correspondence = false;
-    for (const ObservationKey& correspondence : correspondences) {
-      const Point2D& point2d = reconstruction->GetImage(correspondence.first)
-                                   .points2d[correspondence.second];
-      if (point2d.HasPoint3D()) {
-        has_triangulated_correspondence = true;
-        break;
-      }
-    }
-    if (has_triangulated_correspondence &&
-        ContinueObservationAngular(reference, correspondences, options,
-                                   reconstruction)) {
+    if (!has_point && ContinueObservationAngular(reference, correspondences,
+                                                 options, reconstruction)) {
       ++summary.num_completed_observations;
     }
 
     correspondences.push_back(reference);
     const CreateTrackSummary created = CreatePointsFromCorrespondences(
-        correspondences, adjacency, options, reconstruction);
+        correspondences, adjacency, options, reconstruction, candidates);
     summary.num_created_points += created.num_points;
     summary.num_created_observations += created.num_observations;
   }

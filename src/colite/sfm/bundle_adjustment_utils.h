@@ -11,8 +11,30 @@
 
 #include "colite/sfm/global_bundle_adjuster.h"
 #include "colite/core/parallel.h"
+#include "reprojection_cost.h"
 
 namespace colite::bundle_internal {
+
+inline BundlePoseBlock MakePoseBlock(const Pose3& pose) {
+  BundlePoseBlock block;
+  Eigen::Map<Eigen::Vector4d> rotation(block.values);
+  Eigen::Map<Eigen::Vector3d> translation(block.values + 4);
+  rotation = pose.q_cw.coeffs();
+  translation = pose.t_cw;
+  return block;
+}
+
+inline void WritePoseBlock(const BundlePoseBlock& block, Pose3* pose) {
+  pose->q_cw = Eigen::Map<const Eigen::Quaterniond>(block.values).normalized();
+  pose->t_cw = Eigen::Map<const Eigen::Vector3d>(block.values + 4);
+}
+
+inline void FixPoseBlock(ceres::Problem* problem, BundlePoseBlock* block) {
+  problem->AddParameterBlock(block->values, 7);
+  problem->SetParameterBlockConstant(block->values);
+  block->fixed_rotation =
+      Eigen::Map<const Eigen::Quaterniond>(block->values).normalized().toRotationMatrix();
+}
 
 inline ceres::Solver::Options CreateSolverOptions(
     const BundleAdjustmentSolverOptions& controls, int max_num_iterations,
@@ -36,8 +58,12 @@ inline ceres::Solver::Options CreateSolverOptions(
     solver.linear_solver_type = ceres::ITERATIVE_SCHUR;
     solver.preconditioner_type = ceres::SCHUR_JACOBI;
   }
-  solver.num_threads = problem.NumResiduals() < controls.min_num_residuals_for_cpu_multi_threading
-      ? 1 : parallel::getNumThreads();
+  if (problem.NumResiduals() >= controls.min_num_residuals_for_cpu_multi_threading) {
+    solver.num_threads = parallel::getNumThreads();
+    if (controls.max_num_threads > 0) {
+      solver.num_threads = std::min(solver.num_threads, controls.max_num_threads);
+    }
+  }
   return solver;
 }
 
@@ -66,10 +92,9 @@ std::map<ImageId, std::vector<int>> GaugeTranslationConstraints(
   if (!has_fixed_anchor) added_constant_poses->insert(anchor->first);
   if (fixing == BundleGaugeFixing::kFirstImage) return constraints;
   const auto center = [](const PoseBlock& block) -> Eigen::Vector3d {
-    const Eigen::Quaterniond q(block.q_xyzw[3], block.q_xyzw[0],
-                               block.q_xyzw[1], block.q_xyzw[2]);
+    const Eigen::Map<const Eigen::Quaterniond> q(block.values);
     return q.normalized().conjugate() *
-           (-Eigen::Vector3d(block.t[0], block.t[1], block.t[2]));
+           (-Eigen::Map<const Eigen::Vector3d>(block.values + 4));
   };
   const Eigen::Vector3d anchor_center = center(anchor->second);
   // Two distinct fixed camera centers already constrain scale.
@@ -82,11 +107,10 @@ std::map<ImageId, std::vector<int>> GaugeTranslationConstraints(
   }
   for (const auto& [id, block] : poses) {
     if (id == anchor->first || constant_poses.count(id)) continue;
-    const Eigen::Quaterniond q(block.q_xyzw[3], block.q_xyzw[0],
-                               block.q_xyzw[1], block.q_xyzw[2]);
+    const Eigen::Map<const Eigen::Quaterniond> q(block.values);
     const Eigen::Vector3d baseline =
         q.normalized() * anchor_center +
-        Eigen::Vector3d(block.t[0], block.t[1], block.t[2]);
+        Eigen::Map<const Eigen::Vector3d>(block.values + 4);
     Eigen::Index axis;
     if (baseline.cwiseAbs().maxCoeff(&axis) <= 1e-9) continue;
     auto& indices = constraints[id];
@@ -102,15 +126,25 @@ std::map<ImageId, std::vector<int>> GaugeTranslationConstraints(
 
 template <typename Summary>
 void RecordSolverSummary(const ceres::Solver::Summary& solver, Summary* summary) {
+  auto& profile = summary->profile;
+  profile.threads = solver.num_threads_used;
+  profile.ceres_preprocessor_seconds = std::max(0.0, solver.preprocessor_time_in_seconds);
+  profile.minimizer_seconds = std::max(0.0, solver.minimizer_time_in_seconds);
+  profile.residual_seconds = std::max(0.0, solver.residual_evaluation_time_in_seconds);
+  profile.jacobian_seconds = std::max(0.0, solver.jacobian_evaluation_time_in_seconds);
+  profile.linear_solver_seconds = std::max(0.0, solver.linear_solver_time_in_seconds);
+  profile.termination = ceres::TerminationTypeToString(solver.termination_type);
+  profile.reason = solver.message;
   summary->linear_solver_type = ceres::LinearSolverTypeToString(solver.linear_solver_type_used);
+  profile.linear_solver = summary->linear_solver_type;
   summary->solver_num_threads = solver.num_threads_used;
   summary->initial_cost = solver.initial_cost;
   summary->final_cost = solver.final_cost;
   summary->num_unsuccessful_steps = solver.num_unsuccessful_steps;
   for (const auto& iteration : solver.iterations) {
-    if (iteration.iteration > 0 && !iteration.step_is_valid) {
-      ++summary->num_invalid_steps;
-    }
+    if (iteration.iteration == 0) continue;
+    ++profile.iterations;
+    if (!iteration.step_is_valid) ++summary->num_invalid_steps;
   }
   summary->message = solver.BriefReport();
 }
@@ -127,9 +161,9 @@ bool CanCommitSolution(const ceres::Solver::Summary& solver,
     return false;
   }
   for (const auto& [id, block] : poses) {
-    const Eigen::Map<const Eigen::Vector4d> q(block.q_xyzw);
+    const Eigen::Map<const Eigen::Vector4d> q(block.values);
     if (!q.allFinite() || q.norm() <= 0 ||
-        !Eigen::Map<const Eigen::Vector3d>(block.t).allFinite()) return false;
+        !Eigen::Map<const Eigen::Vector3d>(block.values + 4).allFinite()) return false;
   }
   for (const auto& [id, block] : points) {
     if (!Eigen::Map<const Eigen::Vector3d>(block.xyz).allFinite()) return false;

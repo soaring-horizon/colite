@@ -4,6 +4,7 @@
 #include <limits>
 
 #include <gtest/gtest.h>
+#include <opencv2/imgproc.hpp>
 
 namespace colite::mvs {
 namespace {
@@ -105,6 +106,33 @@ TEST(ImageUndistorterTest, AppliesMaximumImageSize) {
                      MakeGradientImage(), options);
   EXPECT_EQ(std::max(result.camera.width, result.camera.height), 40U);
   EXPECT_EQ(std::max(result.image.cols, result.image.rows), 40);
+}
+
+TEST(ImageUndistorterTest, ScalesOddPinholeDimensionsAndIntrinsicsTogether) {
+  const cv::Mat source = MakeGradientImage()(cv::Rect(0, 0, 79, 57));
+  const cv::Size output_size(40, 29);
+  cv::Mat expected;
+  cv::resize(source, expected, output_size, 0.0, 0.0, cv::INTER_AREA);
+  ImageUndistortionOptions options;
+  options.resolution_level = 1;
+  for (const CameraModelId model :
+       {CameraModelId::kSimplePinhole, CameraModelId::kPinhole}) {
+    Camera camera = MakeCamera(model);
+    camera.width = source.cols;
+    camera.height = source.rows;
+    camera.params = InitializeCameraParams(model, 60.0, source.cols, source.rows);
+    const auto result = UndistortImage(camera, source, options);
+    ASSERT_EQ(result.image.size(), output_size);
+    EXPECT_EQ(cv::norm(result.image, expected, cv::NORM_INF), 0.0);
+    EXPECT_EQ(cv::countNonZero(result.valid_mask), output_size.area());
+    EXPECT_EQ(result.valid_pixel_ratio, 1.0);
+
+    const Eigen::Vector3d ray(0.08, -0.1, 1.0);
+    Eigen::Vector2d expected_pixel = ProjectPoint(camera, ray);
+    expected_pixel.x() *= static_cast<double>(output_size.width) / source.cols;
+    expected_pixel.y() *= static_cast<double>(output_size.height) / source.rows;
+    EXPECT_TRUE(ProjectPoint(result.camera, ray).isApprox(expected_pixel));
+  }
 }
 
 TEST(ImageUndistorterTest, RejectsMismatchedInputImage) {

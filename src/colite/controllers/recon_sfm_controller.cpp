@@ -544,6 +544,8 @@ void WriteRunSummary(const std::filesystem::path& output_path,
                << summary.final_global_bundle_adjustment_seconds << "\n"
                << "global_ba_refinements " << summary.num_global_refinements << "\n"
                << "global_ba_growth_refinements " << summary.num_growth_global_refinements << "\n"
+               << "global_ba_deferred_growth_refinements "
+               << summary.num_deferred_growth_global_refinements << "\n"
                << "global_ba_invalid_steps " << summary.num_global_ba_invalid_steps << "\n"
                << "global_ba_last_refinement_change " << summary.last_global_refinement_change << "\n"
                << "color_extraction_seconds "
@@ -630,6 +632,43 @@ void WriteRegistrationDiagnostics(
     const std::filesystem::path& output_path,
     const IncrementalMappingSummary& summary) {
   std::filesystem::create_directories(output_path);
+  std::ofstream bundle(output_path / "ba_solver.tsv");
+  bundle << "phase\timage_id\tpass\tscalar_residuals\tgradient_tolerance"
+            "\tproblem_seconds\tceres_preprocessor_seconds\tminimizer_seconds"
+            "\tresidual_seconds\tjacobian_seconds\tlinear_solver_seconds"
+            "\titerations\ttermination\treason\tmax_iterations\tthreads\tlinear_solver\n";
+  const auto write_profile = [&](const char* phase, ImageId image_id,
+                                 std::size_t pass,
+                                 const BundleAdjustmentProfile& profile) {
+    if (profile.termination.empty()) return;
+    std::string reason = profile.reason;
+    for (char& c : reason) {
+      if (c == '\r' || c == '\n' || c == '\t') c = ' ';
+    }
+    bundle << std::setprecision(17) << phase << '\t' << image_id << '\t'
+           << pass << '\t' << profile.residuals << '\t'
+           << profile.gradient_tolerance << '\t' << profile.problem_seconds
+           << '\t' << profile.ceres_preprocessor_seconds << '\t'
+           << profile.minimizer_seconds << '\t' << profile.residual_seconds
+           << '\t' << profile.jacobian_seconds << '\t'
+           << profile.linear_solver_seconds << '\t' << profile.iterations
+           << '\t' << profile.termination << '\t' << reason
+           << '\t' << profile.max_iterations << '\t' << profile.threads
+           << '\t' << profile.linear_solver << '\n';
+  };
+  for (std::size_t i = 0; i < summary.initialization_refinements.size(); ++i) {
+    write_profile("initial", kInvalidImageId, i + 1,
+                  summary.initialization_refinements[i].bundle_adjustment.profile);
+  }
+  for (const auto& registration : summary.registrations) {
+    for (std::size_t i = 0; i < registration.local_bundle_profiles.size(); ++i) {
+      write_profile("local", registration.image_id, i + 1,
+                    registration.local_bundle_profiles[i]);
+    }
+  }
+  for (const auto& row : summary.global_refinement_diagnostics) {
+    write_profile("global", kInvalidImageId, row.iteration, row.bundle_profile);
+  }
   std::ofstream refinements(output_path / "ba_refinement.tsv");
   refinements << "iteration\ttraced\tbefore\tafter_completion\tafter_filter"
       "\tcompleted_events\tmerged_observation_events\tfiltered_observations"
@@ -1565,7 +1604,9 @@ int ReconSfmController::Run(std::ostream& out) const {
       << "Geometry cache hit: " << (frontend_cache_hit ? 1 : 0) << "\n"
       << "Frontend cache hit: " << (frontend_cache_hit ? 1 : 0) << "\n";
 
-  IncrementalMappingOptions mapping_options = ColmapSfmMappingDefaults();
+  IncrementalMappingOptions mapping_options =
+      options.mapper_type == SfmMapperType::kIncremental
+          ? IncrementalMapperCommandDefaults() : ColmapSfmMappingDefaults();
   // 局部 re-triangulation 比首次建点更积极，因此单独增加一层角度分层：
   // 低 median angle 的两视图边先不参与局部重三角化，新建点也要通过 1 度角度门。
   mapping_options.mapper.triangulation.min_pair_median_triangulation_angle_deg =

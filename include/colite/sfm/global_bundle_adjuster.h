@@ -28,11 +28,13 @@ struct BundleAdjustmentSolverOptions {
   int min_num_residuals_for_cpu_multi_threading = 50000;
   int max_num_images_direct_dense_cpu_solver = 50;
   int max_num_images_direct_sparse_cpu_solver = 1000;
+  int max_num_threads = 0;  // Zero uses the full mapper thread budget.
 
   std::string ValidationError(int max_num_iterations) const {
     if (max_num_iterations < 0) return "max_num_iterations must be non-negative";
     if (max_linear_solver_iterations <= 0)
       return "max_linear_solver_iterations must be positive";
+    if (max_num_threads < 0) return "max_num_threads must be non-negative";
     for (const double value : {function_tolerance, gradient_tolerance, parameter_tolerance}) {
       if (!std::isfinite(value) || value < 0)
         return "BA tolerances must be finite and non-negative";
@@ -68,8 +70,26 @@ struct GlobalBundleAdjustmentOptions {
   double position_prior_loss_scale = 2.0;
 };
 
+struct BundleAdjustmentProfile {
+  double problem_seconds = 0.0;
+  double ceres_preprocessor_seconds = 0.0;
+  double minimizer_seconds = 0.0;
+  double residual_seconds = 0.0;
+  double jacobian_seconds = 0.0;
+  double linear_solver_seconds = 0.0;
+  double gradient_tolerance = 0.0;
+  int residuals = 0;
+  int iterations = 0;
+  int max_iterations = 0;
+  int threads = 0;
+  std::string linear_solver;
+  std::string termination;
+  std::string reason;
+};
+
 struct GlobalBundleAdjustmentSummary {
   bool success = false;
+  BundleAdjustmentProfile profile;
   std::string linear_solver_type;
   std::string requested_linear_solver_type;
   int solver_num_threads = 0;

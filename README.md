@@ -4,7 +4,7 @@
 
 **colite** 是一个参考 [COLMAP](https://colmap.github.io/) 实现的开源三维重建项目，主要用于三维重建算法的学习和实验。使用 C++17 实现从多张照片到三维模型的重建流程，提供 Windows / Linux 原生桌面工作台和命令行。
 
-**0.2.0 · 2026-11-15** · [构建与安装](INSTALL.md) · [桌面使用](docs/desktop_user_guide.md) · [命令行参考](docs/cli_reference.md) · [版本说明](docs/release_notes.md)
+**0.2.1 · 2026-11-29** · [构建与安装](INSTALL.md) · [桌面使用](docs/desktop_user_guide.md) · [命令行参考](docs/cli_reference.md) · [版本说明](docs/release_notes.md)
 
 ![Colite 桌面工作台展示 House 纹理模型、照片列表和重建流程](docs/images/house-textured-mesh.png)
 

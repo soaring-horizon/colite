@@ -1,10 +1,13 @@
 #include "colite/controllers/mapper.h"
 
 #include <algorithm>
+#include <chrono>
 #include <fstream>
 #include <iomanip>
+#include <locale>
 #include <numeric>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -25,6 +28,38 @@
 
 namespace colite::controllers {
 namespace {
+
+constexpr const char* kTextSparseModelFiles[] = {
+    "cameras.txt", "images.txt", "points3D.txt"};
+constexpr const char* kBinarySparseModelFiles[] = {
+    "cameras.bin", "images.bin", "points3D.bin"};
+
+class MapperRunTimings {
+ public:
+  void Record(const char* phase) {
+    const auto now = Clock::now();
+    phases_.emplace_back(phase, std::chrono::duration<double>(now - last_).count());
+    last_ = now;
+  }
+
+  void Log(bool cache_hit) const {
+    std::ostringstream record;
+    record.imbue(std::locale::classic());
+    record << "Mapper stage times: cache_hit=" << cache_hit << std::setprecision(9);
+    for (const auto& [phase, seconds] : phases_) {
+      record << ' ' << phase << "_seconds=" << seconds;
+    }
+    const std::chrono::duration<double> total = last_ - started_;
+    record << " total_seconds=" << total.count();
+    LOG(INFO) << record.str();
+  }
+
+ private:
+  using Clock = std::chrono::steady_clock;
+  Clock::time_point started_ = Clock::now();
+  Clock::time_point last_ = started_;
+  std::vector<std::pair<const char*, double>> phases_;
+};
 
 std::string CurrentStageHash(const std::filesystem::path& workspace_path,
                              const std::string& stage) {
@@ -137,15 +172,11 @@ std::vector<std::filesystem::path> SparseRequiredFiles(
   const auto append_model_files = [&](const std::filesystem::path& model) {
     if (format == ColmapModelFormat::kText ||
         format == ColmapModelFormat::kTextAndBinary) {
-      files.push_back(model / "cameras.txt");
-      files.push_back(model / "images.txt");
-      files.push_back(model / "points3D.txt");
+      for (const char* name : kTextSparseModelFiles) files.push_back(model / name);
     }
     if (format == ColmapModelFormat::kBinary ||
         format == ColmapModelFormat::kTextAndBinary) {
-      files.push_back(model / "cameras.bin");
-      files.push_back(model / "images.bin");
-      files.push_back(model / "points3D.bin");
+      for (const char* name : kBinarySparseModelFiles) files.push_back(model / name);
     }
   };
   append_model_files("sparse");
@@ -156,6 +187,29 @@ std::vector<std::filesystem::path> SparseRequiredFiles(
     files.push_back(model / "points3D.ply");
   }
   return files;
+}
+
+void CopyPrimaryModelFiles(const std::filesystem::path& source,
+                           const std::filesystem::path& destination,
+                           ColmapModelFormat format) {
+  std::filesystem::create_directories(destination);
+  const auto copy = [&](const char* name) {
+    std::filesystem::copy_file(source / name, destination / name,
+                              std::filesystem::copy_options::overwrite_existing);
+  };
+  const auto sync_format = [&](const auto& files, bool enabled) {
+    for (const char* name : files) {
+      if (enabled) copy(name);
+      else std::filesystem::remove(destination / name);
+    }
+  };
+  sync_format(kTextSparseModelFiles, format != ColmapModelFormat::kBinary);
+  sync_format(kBinarySparseModelFiles, format != ColmapModelFormat::kText);
+  // Preserve the legacy writer's cleanup of COLMAP 4 rig/frame metadata.
+  for (const char* name : {"rigs.txt", "frames.txt", "rigs.bin", "frames.bin"}) {
+    std::filesystem::remove(destination / name);
+  }
+  copy("points3D.ply");
 }
 
 void ExportSparseModels(const MapperControllerOptions& options,
@@ -184,6 +238,7 @@ MapperController::MapperController(MapperControllerOptions options)
     : options_(std::move(options)) {}
 
 MapperControllerSummary MapperController::Run() const {
+  MapperRunTimings stage_times;
   if (options_.global_mapping && !options_.input_model_path.empty())
     throw std::invalid_argument("Global mapping cannot continue an input model");
   if (options_.global_mapping) {
@@ -191,11 +246,13 @@ MapperControllerSummary MapperController::Run() const {
       const auto& name = entry.first;
       if (name.rfind("--Mapper.tri_", 0) != 0 && name.rfind("--Mapper.filter_", 0) != 0 &&
           name != "--Mapper.num_threads" && name != "--Mapper.ba_global_max_num_iterations" &&
+          name != "--Mapper.ba_global_max_num_images_direct_sparse_cpu_solver" &&
           name != "--Mapper.ba_global_function_tolerance" && name != "--Mapper.ba_min_num_residuals_for_cpu_multi_threading")
         throw std::invalid_argument(name + " is not applicable to global mapping");
     }
   }
-  IncrementalMappingOptions mapping_options = ColmapSfmMappingDefaults();
+  IncrementalMappingOptions mapping_options = options_.global_mapping
+      ? ColmapSfmMappingDefaults() : IncrementalMapperCommandDefaults();
   mapping_options.mapper.triangulation.min_pair_median_triangulation_angle_deg =
       0.0;
   mapping_options.mapper.local_retriangulation_filter
@@ -218,13 +275,17 @@ MapperControllerSummary MapperController::Run() const {
             << " merge_models=" << (options_.merge_models ? 1 : 0)
             << " input_model=" << options_.input_model_path.string();
   const std::string config_hash = MapperConfigHash(options_);
-  if (const auto cached_summary =
-          ReadCachedMapperSummary(options_.workspace_path, config_hash)) {
+  const auto cached_summary =
+      ReadCachedMapperSummary(options_.workspace_path, config_hash);
+  stage_times.Record("prepare_and_cache_check");
+  if (cached_summary) {
     LOG(INFO) << "Mapper cache hit: registered_images="
               << cached_summary->num_registered_images
               << " points3d=" << cached_summary->num_points3d
               << " models=" << cached_summary->num_models;
     ExportSparseModels(options_, *cached_summary);
+    stage_times.Record("export");
+    stage_times.Log(true);
     return *cached_summary;
   }
 
@@ -234,13 +295,16 @@ MapperControllerSummary MapperController::Run() const {
   if (cameras.empty() || images.size() < 2) {
     throw std::runtime_error("Workspace must contain cameras and images");
   }
+  stage_times.Record("workspace_index");
 
   MatchGraph graph;
   ReadWorkspaceFeatureSets(options_.workspace_path, &graph,
                            WorkspaceFeatureLoading::kDeferredDescriptors);
+  stage_times.Record("feature_read");
   // Mapping consumes verified correspondences; raw descriptor candidates are
   // only needed by the matcher and need not be parsed or retained here.
   ReadWorkspaceVerifiedGeometries(options_.workspace_path, &graph);
+  stage_times.Record("verified_geometry_read");
 
   Reconstruction reconstruction = ReadWorkspaceReconstruction(
       options_.workspace_path);
@@ -255,6 +319,7 @@ MapperControllerSummary MapperController::Run() const {
           (options_.image_path / image.name).string();
     }
   }
+  stage_times.Record("reconstruction_read");
 
   struct ThreadScope {
     int previous = parallel::getNumThreads();
@@ -274,6 +339,7 @@ MapperControllerSummary MapperController::Run() const {
   }
   const auto recovered_poses = RecoverMatchGraphRelativePoses(cameras_by_image, &graph);
   LOG(INFO) << "Recovered missing relative poses=" << recovered_poses;
+  stage_times.Record("relative_pose_recovery");
   MultiModelMappingResult result;
   if (options_.global_mapping) {
     auto global = options_.global_options;
@@ -297,6 +363,7 @@ MapperControllerSummary MapperController::Run() const {
   } else {
     result = RunIncrementalMappingMultiple(graph, multi_options, std::move(reconstruction));
   }
+  stage_times.Record("mapping");
   if (result.models.empty()) {
     throw std::runtime_error("Mapper did not produce a valid sparse model");
   }
@@ -339,21 +406,25 @@ MapperControllerSummary MapperController::Run() const {
                 << " final_error=" << ba_summary.final_mean_position_error;
     }
   }
+  stage_times.Record("post_mapping_and_position_priors");
   for (Reconstruction& model : result.models) {
     ExtractPointColors(&model);
+  }
+  stage_times.Record("point_colors");
+  for (Reconstruction& model : result.models) {
     UpdatePoint3DReprojectionErrors(&model);
   }
+  stage_times.Record("point_errors");
   Reconstruction& primary = result.models[order.front()];
   const IncrementalMappingSummary& mapping_summary =
       result.mapping_summaries[order.front()];
+  const auto sparse_path = WorkspaceSparsePath(options_.workspace_path);
   WriteWorkspaceSparseReconstruction(options_.workspace_path, primary,
                                      options_.output_model_format);
-  WritePlyPointCloud(WorkspaceSparsePath(options_.workspace_path) /
-                         "points3D.ply",
-                     primary);
-  const std::filesystem::path models_path =
-      WorkspaceSparsePath(options_.workspace_path) / "models";
-  for (std::size_t output_idx = 0; output_idx < order.size(); ++output_idx) {
+  WritePlyPointCloud(sparse_path / "points3D.ply", primary);
+  const auto models_path = sparse_path / "models";
+  CopyPrimaryModelFiles(sparse_path, models_path / "0", options_.output_model_format);
+  for (std::size_t output_idx = 1; output_idx < order.size(); ++output_idx) {
     const std::filesystem::path model_path =
         models_path / std::to_string(output_idx);
     WriteColmapReconstruction(model_path, result.models[order[output_idx]],
@@ -361,6 +432,7 @@ MapperControllerSummary MapperController::Run() const {
     WritePlyPointCloud(model_path / "points3D.ply",
                        result.models[order[output_idx]]);
   }
+  stage_times.Record("workspace_model_write");
   std::ofstream models_file(WorkspaceSparsePath(options_.workspace_path) /
                             "models.txt");
   models_file << "# MODEL_INDEX REGISTERED_IMAGES POINTS3D PATH\n";
@@ -432,6 +504,8 @@ MapperControllerSummary MapperController::Run() const {
                << "global_ba_refinements " << mapping_summary.num_global_refinements
                << "\n"
                << "global_ba_growth_refinements " << mapping_summary.num_growth_global_refinements
+               << "\nglobal_ba_deferred_growth_refinements "
+               << mapping_summary.num_deferred_growth_global_refinements
                << "\n"
                << "registration_recovery_attempts " << mapping_summary.num_registration_recovery_attempts
                << "\n"
@@ -501,12 +575,15 @@ MapperControllerSummary MapperController::Run() const {
        {"final_mean_position_error",
         std::to_string(summary.final_mean_position_error)}},
       SparseRequiredFiles(result.models.size(), options_.output_model_format));
+  stage_times.Record("summaries_and_cache_write");
   LOG(INFO) << "Mapper complete: success=" << (summary.success ? 1 : 0)
             << " registered_images=" << summary.num_registered_images
             << " points3d=" << summary.num_points3d
             << " models=" << summary.num_models
             << " unregistered_images=" << summary.num_unregistered_images;
   ExportSparseModels(options_, summary);
+  stage_times.Record("export");
+  stage_times.Log(false);
   return summary;
 }
 

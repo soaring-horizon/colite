@@ -4,7 +4,7 @@
 
 Colite is an open-source photogrammetry project that uses [COLMAP](https://colmap.github.io/) as a reference. Its primary purpose is learning and experimentation. It implements reconstruction from photographs in C++17 and provides a native workbench and command line for Windows and Linux. You can follow the pipeline from keypoints and matches through camera poses, point clouds, and textured meshes, and inspect what each stage produces.
 
-**0.2.0 · 2026-11-15** · [Build and install](INSTALL.md) · [Desktop guide](docs/desktop_user_guide.md) · [CLI reference](docs/cli_reference.md) · [Release notes](docs/release_notes.md) (guides in Chinese)
+**0.2.1 · 2026-11-29** · [Build and install](INSTALL.md) · [Desktop guide](docs/desktop_user_guide.md) · [CLI reference](docs/cli_reference.md) · [Release notes](docs/release_notes.md) (guides in Chinese)
 
 ![Colite workbench showing the House textured mesh, photo browser, and reconstruction stages](docs/images/house-textured-mesh.png)
 

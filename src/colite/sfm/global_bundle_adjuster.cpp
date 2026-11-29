@@ -1,7 +1,9 @@
 #include "colite/sfm/global_bundle_adjuster.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <limits>
 #include <map>
 #include <set>
 #include <utility>
@@ -20,10 +22,9 @@
 namespace colite {
 namespace {
 
-struct PoseBlock {
-  double q_xyzw[4] = {0.0, 0.0, 0.0, 1.0};
-  double t[3] = {0.0, 0.0, 0.0};
-};
+using bundle_internal::BundlePoseBlock;
+using bundle_internal::MakePoseBlock;
+using bundle_internal::WritePoseBlock;
 
 struct PointBlock {
   double xyz[3] = {0.0, 0.0, 0.0};
@@ -41,9 +42,8 @@ struct PositionPriorCost {
       : position_(std::move(position)), inverse_stddev_(inverse_stddev) {}
 
   template <typename T>
-  bool operator()(const T* const q_xyzw,
-                  const T* const translation,
-                  T* residuals) const {
+  bool operator()(const T* const q_xyzw, T* residuals) const {
+    const T* translation = q_xyzw + 4;
     const Eigen::Quaternion<T> rotation(q_xyzw[3], q_xyzw[0], q_xyzw[1],
                                         q_xyzw[2]);
     const Eigen::Matrix<T, 3, 1> t(translation[0], translation[1],
@@ -60,100 +60,115 @@ struct PositionPriorCost {
   double inverse_stddev_ = 1.0;
 };
 
-bool ProjectWithParams(CameraModelId model_id,
-                       const double* params,
-                       const Eigen::Vector3d& point_camera,
-                       Eigen::Vector2d* projected) {
-  return ProjectPointWithCameraParams(model_id, params, point_camera,
-                                      projected);
+template <CameraModelId model>
+bool ProjectCommonCamera(const double* params, const Eigen::Vector3d& xyz,
+                         Eigen::Vector2d* projected,
+                         Eigen::Matrix<double, 2, 3>* point_jacobian,
+                         double* camera_jacobian) {
+  constexpr bool kSeparateFocals = model == CameraModelId::kPinhole;
+  constexpr bool kRadial = model == CameraModelId::kSimpleRadial;
+  constexpr int kNumParams = kSeparateFocals || kRadial ? 4 : 3;
+  constexpr double kEpsilon = std::numeric_limits<double>::epsilon();
+  const double fx = params[0];
+  const double fy = kSeparateFocals ? params[1] : fx;
+  if (xyz.z() < kEpsilon || !xyz.allFinite() ||
+      fx <= kEpsilon || fy <= kEpsilon ||
+      !std::all_of(params, params + kNumParams,
+                   [](double value) { return std::isfinite(value); })) {
+    return false;
+  }
+
+  const double inverse_z = 1.0 / xyz.z();
+  const double x = xyz.x() * inverse_z;
+  const double y = xyz.y() * inverse_z;
+  const double radius2 = kRadial ? x * x + y * y : 0.0;
+  const double radial = kRadial ? params[3] : 0.0;
+  const double scale = kRadial ? 1.0 + radial * radius2 : 1.0;
+  const double dx = x * scale;
+  const double dy = y * scale;
+  const int center = kSeparateFocals ? 2 : 1;
+  *projected = {fx * dx + params[center], fy * dy + params[center + 1]};
+  if (!projected->allFinite()) return false;
+
+  if (point_jacobian) {
+    const double xx = (scale + 2.0 * radial * x * x) * fx * inverse_z;
+    const double yy = (scale + 2.0 * radial * y * y) * fy * inverse_z;
+    const double xy = kRadial ? 2.0 * radial * x * y * fx * inverse_z : 0.0;
+    *point_jacobian << xx, xy, -(xx * x + xy * y),
+                       xy, yy, -(xy * x + yy * y);
+    if (!point_jacobian->allFinite()) return false;
+  }
+  if (camera_jacobian) {
+    Eigen::Map<Eigen::Matrix<double, 2, kNumParams, Eigen::RowMajor>> out(
+        camera_jacobian);
+    if constexpr (kSeparateFocals) {
+      out << x, 0.0, 1.0, 0.0,
+             0.0, y, 0.0, 1.0;
+    } else if constexpr (kRadial) {
+      out << dx, 1.0, 0.0, fx * x * radius2,
+             dy, 0.0, 1.0, fy * y * radius2;
+    } else {
+      out << x, 1.0, 0.0,
+             y, 0.0, 1.0;
+    }
+  }
+  return true;
 }
 
-bool AnalyticProjectionJacobian(CameraModelId model_id,
-                                const double* params,
-                                const Eigen::Vector3d& point_camera,
-                                Eigen::Matrix<double, 2, 3>* jacobian) {
-  if (jacobian == nullptr || !point_camera.allFinite() ||
-      point_camera.z() <= 0.0) {
-    return false;
+bool ProjectBundlePoint(CameraModelId model, const double* params,
+                        std::size_t num_params, const Eigen::Vector3d& xyz,
+                        Eigen::Vector2d* pixel,
+                        Eigen::Matrix<double, 2, 3>* point_jacobian,
+                        double* camera_jacobian) {
+  switch (model) {
+    case CameraModelId::kSimplePinhole:
+      return ProjectCommonCamera<CameraModelId::kSimplePinhole>(
+          params, xyz, pixel, point_jacobian, camera_jacobian);
+    case CameraModelId::kPinhole:
+      return ProjectCommonCamera<CameraModelId::kPinhole>(
+          params, xyz, pixel, point_jacobian, camera_jacobian);
+    case CameraModelId::kSimpleRadial:
+      return ProjectCommonCamera<CameraModelId::kSimpleRadial>(
+          params, xyz, pixel, point_jacobian, camera_jacobian);
+    default:
+      break;
   }
-  const double inverse_z = 1.0 / point_camera.z();
-  const double x = point_camera.x() * inverse_z;
-  const double y = point_camera.y() * inverse_z;
-  Eigen::Matrix2d normalized_jacobian = Eigen::Matrix2d::Zero();
-  if (model_id == CameraModelId::kSimplePinhole) {
-    normalized_jacobian(0, 0) = params[0];
-    normalized_jacobian(1, 1) = params[0];
-  } else if (model_id == CameraModelId::kPinhole) {
-    normalized_jacobian(0, 0) = params[0];
-    normalized_jacobian(1, 1) = params[1];
-  } else if (model_id == CameraModelId::kSimpleRadial) {
-    const double focal = params[0];
-    const double radial = params[3];
-    const double xy = 2.0 * radial * x * y;
-    const double scale = 1.0 + radial * (x * x + y * y);
-    normalized_jacobian(0, 0) =
-        focal * (scale + 2.0 * radial * x * x);
-    normalized_jacobian(0, 1) = focal * xy;
-    normalized_jacobian(1, 0) = focal * xy;
-    normalized_jacobian(1, 1) =
-        focal * (scale + 2.0 * radial * y * y);
-  } else {
-    return false;
+  if (!ProjectPointWithCameraParams(model, params, xyz, pixel)) return false;
+  constexpr double kStep = 1e-6;
+  if (point_jacobian) {
+    for (int axis = 0; axis < 3; ++axis) {
+      Eigen::Vector3d shifted = xyz;
+      shifted[axis] += kStep;
+      Eigen::Vector2d shifted_pixel;
+      if (!ProjectPointWithCameraParams(model, params, shifted, &shifted_pixel)) {
+        return false;
+      }
+      point_jacobian->col(axis) = (shifted_pixel - *pixel) / kStep;
+    }
   }
-  Eigen::Matrix<double, 2, 3> perspective_jacobian;
-  perspective_jacobian << inverse_z, 0.0, -x * inverse_z,
-                          0.0, inverse_z, -y * inverse_z;
-  *jacobian = normalized_jacobian * perspective_jacobian;
-  return jacobian->allFinite();
-}
-
-bool AnalyticCameraParamsJacobian(CameraModelId model_id,
-                                  const double* params,
-                                  const Eigen::Vector3d& point_camera,
-                                  double* jacobian) {
-  if (jacobian == nullptr || !point_camera.allFinite() ||
-      point_camera.z() <= 0.0) {
-    return false;
+  if (camera_jacobian) {
+    std::vector<double> shifted(params, params + num_params);
+    for (std::size_t i = 0; i < num_params; ++i) {
+      shifted[i] += kStep;
+      Eigen::Vector2d shifted_pixel;
+      if (!ProjectPointWithCameraParams(model, shifted.data(), xyz, &shifted_pixel)) {
+        return false;
+      }
+      shifted[i] = params[i];
+      camera_jacobian[i] = (shifted_pixel.x() - pixel->x()) / kStep;
+      camera_jacobian[num_params + i] = (shifted_pixel.y() - pixel->y()) / kStep;
+    }
   }
-  const double x = point_camera.x() / point_camera.z();
-  const double y = point_camera.y() / point_camera.z();
-  if (model_id == CameraModelId::kSimplePinhole) {
-    jacobian[0] = x; jacobian[1] = 1.0; jacobian[2] = 0.0;
-    jacobian[3] = y; jacobian[4] = 0.0; jacobian[5] = 1.0;
-    return true;
-  }
-  if (model_id == CameraModelId::kPinhole) {
-    jacobian[0] = x;   jacobian[1] = 0.0;
-    jacobian[2] = 1.0; jacobian[3] = 0.0;
-    jacobian[4] = 0.0; jacobian[5] = y;
-    jacobian[6] = 0.0; jacobian[7] = 1.0;
-    return true;
-  }
-  if (model_id == CameraModelId::kSimpleRadial) {
-    const double radius2 = x * x + y * y;
-    const double scale = 1.0 + params[3] * radius2;
-    jacobian[0] = x * scale;
-    jacobian[1] = 1.0;
-    jacobian[2] = 0.0;
-    jacobian[3] = params[0] * x * radius2;
-    jacobian[4] = y * scale;
-    jacobian[5] = 0.0;
-    jacobian[6] = 1.0;
-    jacobian[7] = params[0] * y * radius2;
-    return true;
-  }
-  return false;
+  return true;
 }
 
 Eigen::Matrix<double, 3, 4> AnalyticQuaternionPointJacobian(
-    const double* q_xyzw,
+    const Eigen::Vector4d& q,
+    double norm,
     const Eigen::Vector3d& point_world) {
-  Eigen::Vector4d raw(q_xyzw[0], q_xyzw[1], q_xyzw[2], q_xyzw[3]);
-  const double norm = raw.norm();
   if (!std::isfinite(norm) || norm <= 0.0) {
     return Eigen::Matrix<double, 3, 4>::Zero();
   }
-  const Eigen::Vector4d q = raw / norm;
   const double x = q[0], y = q[1], z = q[2], w = q[3];
   const double px = point_world.x(), py = point_world.y();
   const double pz = point_world.z();
@@ -170,167 +185,115 @@ Eigen::Matrix<double, 3, 4> AnalyticQuaternionPointJacobian(
   unit_jacobian.col(3) << -2.0 * z * py + 2.0 * y * pz,
       2.0 * z * px - 2.0 * x * pz,
       -2.0 * y * px + 2.0 * x * py;
-  const Eigen::Matrix4d normalization_jacobian =
-      (Eigen::Matrix4d::Identity() - q * q.transpose()) / norm;
-  return unit_jacobian * normalization_jacobian;
+  // Apply the normalization derivative (I - q*q^T) / norm as a rank-one
+  // correction instead of constructing and multiplying a 4x4 matrix.
+  const Eigen::Vector3d radial_derivative = unit_jacobian * q;
+  return (unit_jacobian - radial_derivative * q.transpose()) / norm;
 }
 
+enum class ReprojectionPoseLayout { kSplit, kRigid, kFixed };
+
+template <ReprojectionPoseLayout layout>
 class ReprojectionCost final : public ceres::CostFunction {
  public:
   ReprojectionCost(CameraModelId model_id,
                    std::size_t num_camera_params,
-                   Eigen::Vector2d observed_xy)
+                   const Eigen::Vector2d& observed_xy,
+                   const BundlePoseBlock* fixed_pose = nullptr)
       : model_id_(model_id),
         num_camera_params_(num_camera_params),
-        observed_xy_(std::move(observed_xy)) {
+        observed_xy_(observed_xy),
+        fixed_pose_(fixed_pose) {
     set_num_residuals(2);
-    mutable_parameter_block_sizes()->push_back(4);
-    mutable_parameter_block_sizes()->push_back(3);
-    mutable_parameter_block_sizes()->push_back(3);
-    mutable_parameter_block_sizes()->push_back(
-        static_cast<int>(num_camera_params_));
+    const int camera_size = static_cast<int>(num_camera_params_);
+    if constexpr (layout == ReprojectionPoseLayout::kSplit) {
+      *mutable_parameter_block_sizes() = {4, 3, 3, camera_size};
+    } else if constexpr (layout == ReprojectionPoseLayout::kRigid) {
+      *mutable_parameter_block_sizes() = {7, 3, camera_size};
+    } else {
+      *mutable_parameter_block_sizes() = {3, camera_size};
+    }
   }
 
   bool Evaluate(double const* const* parameters,
                 double* residuals,
                 double** jacobians) const override {
-    if (!EvaluateResidual(parameters[0], parameters[1], parameters[2],
-                          parameters[3], residuals)) {
-      return false;
-    }
-    if (jacobians == nullptr) {
-      return true;
-    }
-
-    constexpr double kEps = 1e-6;
-    if (jacobians[0] != nullptr || jacobians[1] != nullptr ||
-        jacobians[2] != nullptr) {
-      Eigen::Quaterniond q(parameters[0][3], parameters[0][0],
-                           parameters[0][1], parameters[0][2]);
-      q.normalize();
-      const Eigen::Matrix3d rotation = q.toRotationMatrix();
-      const Eigen::Vector3d point_camera =
-          rotation * Eigen::Vector3d(parameters[2][0], parameters[2][1],
-                                     parameters[2][2]) +
-          Eigen::Vector3d(parameters[1][0], parameters[1][1],
-                          parameters[1][2]);
-      Eigen::Matrix<double, 2, 3> projection_jacobian;
-      if (!AnalyticProjectionJacobian(model_id_, parameters[3], point_camera,
-                                      &projection_jacobian)) {
-        for (int axis = 0; axis < 3; ++axis) {
-          Eigen::Vector3d perturbed = point_camera;
-          perturbed[axis] += kEps;
-          Eigen::Vector2d projected;
-          if (!ProjectWithParams(model_id_, parameters[3], perturbed,
-                                 &projected)) {
-            return false;
-          }
-          projection_jacobian(0, axis) =
-              (projected.x() - (residuals[0] + observed_xy_.x())) / kEps;
-          projection_jacobian(1, axis) =
-              (projected.y() - (residuals[1] + observed_xy_.y())) / kEps;
-        }
-      }
-      if (jacobians[1] != nullptr) {
-        for (int row = 0; row < 2; ++row) {
-          for (int col = 0; col < 3; ++col) {
-            jacobians[1][row * 3 + col] = projection_jacobian(row, col);
-          }
-        }
-      }
-      if (jacobians[2] != nullptr) {
-        const Eigen::Matrix<double, 2, 3> point_jacobian =
-            projection_jacobian * rotation;
-        for (int row = 0; row < 2; ++row) {
-          for (int col = 0; col < 3; ++col) {
-            jacobians[2][row * 3 + col] = point_jacobian(row, col);
-          }
-        }
-      }
-      if (jacobians[0] != nullptr) {
-        const Eigen::Vector3d point_world(parameters[2][0], parameters[2][1],
-                                          parameters[2][2]);
-        const Eigen::Matrix<double, 2, 4> quaternion_jacobian =
-            projection_jacobian *
-            AnalyticQuaternionPointJacobian(parameters[0], point_world);
-        for (int row = 0; row < 2; ++row) {
-          for (int col = 0; col < 4; ++col) {
-            jacobians[0][row * 4 + col] = quaternion_jacobian(row, col);
-          }
-        }
-      }
+    constexpr bool kFixed = layout == ReprojectionPoseLayout::kFixed;
+    constexpr bool kSplit = layout == ReprojectionPoseLayout::kSplit;
+    constexpr int kPoint = kFixed ? 0 : (kSplit ? 2 : 1);
+    const Eigen::Map<const Eigen::Vector3d> point_world(parameters[kPoint]);
+    const double* camera_params = parameters[kPoint + 1];
+    Eigen::Quaterniond q;
+    double quaternion_norm = 0.0;
+    Eigen::Vector3d point_camera;
+    if constexpr (kFixed) {
+      point_camera = *fixed_pose_->fixed_rotation * point_world +
+                     Eigen::Map<const Eigen::Vector3d>(fixed_pose_->values + 4);
+    } else {
+      q = Eigen::Map<const Eigen::Quaterniond>(parameters[0]);
+      quaternion_norm = q.norm();
+      if (quaternion_norm > 0.0) q.coeffs() /= quaternion_norm;
+      const Eigen::Map<const Eigen::Vector3d> translation(
+          kSplit ? parameters[1] : parameters[0] + 4);
+      point_camera = q * point_world + translation;
     }
 
-    bool analytic_camera_params = false;
-    if (jacobians[3] != nullptr) {
-      Eigen::Quaterniond q(parameters[0][3], parameters[0][0],
-                           parameters[0][1], parameters[0][2]);
-      q.normalize();
-      const Eigen::Vector3d point_camera =
-          q * Eigen::Vector3d(parameters[2][0], parameters[2][1],
-                              parameters[2][2]) +
-          Eigen::Vector3d(parameters[1][0], parameters[1][1],
-                          parameters[1][2]);
-      analytic_camera_params = AnalyticCameraParamsJacobian(
-          model_id_, parameters[3], point_camera, jacobians[3]);
-    }
-    const int block_sizes[4] = {4, 3, 3, static_cast<int>(num_camera_params_)};
-    const int numeric_blocks[2] = {0, 3};
-    for (const int block_idx : numeric_blocks) {
-      if (jacobians[block_idx] == nullptr) {
-        continue;
-      }
-      if (block_idx == 0 ||
-          (block_idx == 3 && analytic_camera_params)) {
-        continue;
-      }
-      for (int param_idx = 0; param_idx < block_sizes[block_idx]; ++param_idx) {
-        std::vector<double> perturbed(
-            parameters[block_idx],
-            parameters[block_idx] + block_sizes[block_idx]);
-        perturbed[param_idx] += kEps;
-        double const* plus_parameters[4] = {parameters[0], parameters[1],
-                                            parameters[2], parameters[3]};
-        plus_parameters[block_idx] = perturbed.data();
-        double plus_residuals[2] = {0.0, 0.0};
-        if (!EvaluateResidual(plus_parameters[0], plus_parameters[1],
-                              plus_parameters[2], plus_parameters[3],
-                              plus_residuals)) {
-          return false;
-        }
-        jacobians[block_idx][0 * block_sizes[block_idx] + param_idx] =
-            (plus_residuals[0] - residuals[0]) / kEps;
-        jacobians[block_idx][1 * block_sizes[block_idx] + param_idx] =
-            (plus_residuals[1] - residuals[1]) / kEps;
-      }
-    }
-    return true;
-  }
-
- private:
-  bool EvaluateResidual(const double* q_xyzw,
-                        const double* t,
-                        const double* xyz,
-                        const double* camera_params,
-                        double* residuals) const {
-    Eigen::Quaterniond q(q_xyzw[3], q_xyzw[0], q_xyzw[1], q_xyzw[2]);
-    q.normalize();
-    const Eigen::Vector3d point_world(xyz[0], xyz[1], xyz[2]);
-    const Eigen::Vector3d point_camera =
-        q * point_world + Eigen::Vector3d(t[0], t[1], t[2]);
+    double* pose_jacobian = jacobians && !kFixed ? jacobians[0] : nullptr;
+    double* translation_jacobian = jacobians && kSplit ? jacobians[1] : nullptr;
+    double* point_jacobian = jacobians ? jacobians[kPoint] : nullptr;
+    double* camera_jacobian = jacobians ? jacobians[kPoint + 1] : nullptr;
+    const bool needs_point_chain = pose_jacobian || translation_jacobian || point_jacobian;
+    Eigen::Matrix<double, 2, 3> projection_jacobian;
     Eigen::Vector2d projected;
-    if (!ProjectWithParams(model_id_, camera_params, point_camera,
-                           &projected)) {
+    if (!ProjectBundlePoint(model_id_, camera_params, num_camera_params_,
+                            point_camera, &projected,
+                            needs_point_chain ? &projection_jacobian : nullptr,
+                            camera_jacobian)) {
       return false;
     }
     residuals[0] = projected.x() - observed_xy_.x();
     residuals[1] = projected.y() - observed_xy_.y();
+    using Jacobian23 = Eigen::Matrix<double, 2, 3, Eigen::RowMajor>;
+    if (needs_point_chain) {
+      if (point_jacobian) {
+        Eigen::Map<Jacobian23> out(point_jacobian);
+        if constexpr (kFixed) {
+          out = projection_jacobian * *fixed_pose_->fixed_rotation;
+        } else {
+          out = projection_jacobian * q.toRotationMatrix();
+        }
+      }
+      if constexpr (!kFixed) {
+        if (pose_jacobian) {
+          const Eigen::Matrix<double, 2, 4> quaternion_jacobian =
+              projection_jacobian * AnalyticQuaternionPointJacobian(
+                  q.coeffs(), quaternion_norm, point_world);
+          if constexpr (kSplit) {
+            Eigen::Map<Eigen::Matrix<double, 2, 4, Eigen::RowMajor>> out(pose_jacobian);
+            out = quaternion_jacobian;
+          } else {
+            Eigen::Map<Eigen::Matrix<double, 2, 7, Eigen::RowMajor>> out(pose_jacobian);
+            out.leftCols<4>() = quaternion_jacobian;
+            out.rightCols<3>() = projection_jacobian;
+          }
+        }
+      }
+      if constexpr (kSplit) {
+        if (translation_jacobian) {
+          Eigen::Map<Jacobian23> out(translation_jacobian);
+          out = projection_jacobian;
+        }
+      }
+    }
+
     return true;
   }
 
-  CameraModelId model_id_ = CameraModelId::kInvalid;
-  std::size_t num_camera_params_ = 0;
-  Eigen::Vector2d observed_xy_ = Eigen::Vector2d::Zero();
+ private:
+  CameraModelId model_id_;
+  std::size_t num_camera_params_;
+  Eigen::Vector2d observed_xy_;
+  const BundlePoseBlock* fixed_pose_;
 };
 
 std::vector<int> ConstantCameraParameterIndices(
@@ -355,7 +318,7 @@ std::vector<int> ConstantCameraParameterIndices(
 
 std::map<ImageId, std::vector<int>> BuildGaugeTranslationConstraints(
     const BundleGaugeFixing gauge_fixing,
-    const std::map<ImageId, PoseBlock>& pose_blocks,
+    const std::map<ImageId, BundlePoseBlock>& pose_blocks,
     const std::set<ImageId>& constant_pose_image_ids,
     const std::map<ImageId, std::vector<int>>& explicit_constraints,
     std::set<ImageId>* gauge_constant_pose_image_ids) {
@@ -364,31 +327,12 @@ std::map<ImageId, std::vector<int>> BuildGaugeTranslationConstraints(
       gauge_constant_pose_image_ids);
 }
 
-PoseBlock MakePoseBlock(const Pose3& pose) {
-  PoseBlock block;
-  block.q_xyzw[0] = pose.q_cw.x();
-  block.q_xyzw[1] = pose.q_cw.y();
-  block.q_xyzw[2] = pose.q_cw.z();
-  block.q_xyzw[3] = pose.q_cw.w();
-  block.t[0] = pose.t_cw.x();
-  block.t[1] = pose.t_cw.y();
-  block.t[2] = pose.t_cw.z();
-  return block;
-}
-
 PointBlock MakePointBlock(const Point3D& point3d) {
   PointBlock block;
   block.xyz[0] = point3d.xyz.x();
   block.xyz[1] = point3d.xyz.y();
   block.xyz[2] = point3d.xyz.z();
   return block;
-}
-
-void WritePoseBlock(const PoseBlock& block, Pose3* pose) {
-  pose->q_cw = Eigen::Quaterniond(block.q_xyzw[3], block.q_xyzw[0],
-                                  block.q_xyzw[1], block.q_xyzw[2])
-                   .normalized();
-  pose->t_cw = Eigen::Vector3d(block.t[0], block.t[1], block.t[2]);
 }
 
 void WritePointBlock(const PointBlock& block, Point3D* point3d) {
@@ -459,13 +403,32 @@ double MeanPositionPriorError(const Reconstruction& reconstruction,
 ceres::CostFunction* bundle_internal::CreateReprojectionCost(
     CameraModelId model_id, std::size_t num_camera_params,
     const Eigen::Vector2d& observed_xy) {
-  return new ReprojectionCost(model_id, num_camera_params, observed_xy);
+  return new ReprojectionCost<ReprojectionPoseLayout::kSplit>(
+      model_id, num_camera_params, observed_xy);
+}
+
+void bundle_internal::AddBundleReprojectionResidual(
+    ceres::Problem* problem, const Camera& camera,
+    const Eigen::Vector2d& observed_xy, ceres::LossFunction* loss,
+    BundlePoseBlock* pose, double* world_point, double* camera_params) {
+  if (pose->fixed_rotation.has_value()) {
+    problem->AddResidualBlock(
+        new ReprojectionCost<ReprojectionPoseLayout::kFixed>(
+            camera.model_id, camera.params.size(), observed_xy, pose),
+        loss, world_point, camera_params);
+  } else {
+    problem->AddResidualBlock(
+        new ReprojectionCost<ReprojectionPoseLayout::kRigid>(
+            camera.model_id, camera.params.size(), observed_xy),
+        loss, pose->values, world_point, camera_params);
+  }
 }
 
 GlobalBundleAdjustmentSummary AdjustGlobalBundle(
     const GlobalBundleAdjustmentOptions& options,
     Reconstruction* reconstruction) {
   GlobalBundleAdjustmentSummary summary;
+  const auto started = std::chrono::steady_clock::now();
   if (reconstruction == nullptr) {
     summary.message = "Reconstruction is null";
     return summary;
@@ -502,7 +465,7 @@ GlobalBundleAdjustmentSummary AdjustGlobalBundle(
     return summary;
   }
 
-  std::map<ImageId, PoseBlock> pose_blocks;
+  std::map<ImageId, BundlePoseBlock> pose_blocks;
   std::set<ImageId> observed_image_ids;
   std::map<Point3DId, std::size_t> point_observation_counts;
   for (const auto& observation : observations) {
@@ -540,25 +503,23 @@ GlobalBundleAdjustmentSummary AdjustGlobalBundle(
   summary.gauge_constant_translation_idxs = constant_translation_idxs;
 
   for (auto& [image_id, block] : pose_blocks) {
-    ceres_compat::AddEigenQuaternionParameterBlock(&problem, block.q_xyzw);
-    problem.AddParameterBlock(block.t, 3);
     const bool constant_pose =
         !options.refine_poses ||
         constant_pose_image_ids.find(image_id) !=
             constant_pose_image_ids.end();
     if (constant_pose) {
-      problem.SetParameterBlockConstant(block.q_xyzw);
-      problem.SetParameterBlockConstant(block.t);
+      bundle_internal::FixPoseBlock(&problem, &block);
     } else {
-      if (options.constant_pose_rotation || options.constant_rotation_image_ids.count(image_id) > 0) {
-        problem.SetParameterBlockConstant(block.q_xyzw);
-      }
       ++summary.num_variable_images;
       const auto translation_it = constant_translation_idxs.find(image_id);
-      if (translation_it != constant_translation_idxs.end() &&
-          !translation_it->second.empty()) {
-        ceres_compat::SetSubsetParameterization(
-            &problem, block.t, 3, translation_it->second);
+      const std::vector<int> no_translation_constraints;
+      const auto& translation_constraints =
+          translation_it == constant_translation_idxs.end()
+              ? no_translation_constraints : translation_it->second;
+      ceres_compat::AddRigidPoseParameterBlock(
+          &problem, block.values, options.constant_pose_rotation ||
+              options.constant_rotation_image_ids.count(image_id) > 0, translation_constraints);
+      if (!translation_constraints.empty()) {
         ++summary.num_gauge_constant_translation_images;
       }
     }
@@ -606,18 +567,15 @@ GlobalBundleAdjustmentSummary AdjustGlobalBundle(
     }
   }
 
+  ceres::LossFunction* reprojection_loss =
+      options.loss_scale > 0.0 ? new ceres::SoftLOneLoss(options.loss_scale)
+                               : nullptr;
   for (const Observation& observation : observations) {
     const Image& image = reconstruction->GetImage(observation.image_id);
     const Camera& camera = reconstruction->GetCamera(image.camera_id);
-    ceres::LossFunction* loss_function =
-        options.loss_scale > 0.0 ? new ceres::SoftLOneLoss(options.loss_scale)
-                                 : nullptr;
-    problem.AddResidualBlock(
-        bundle_internal::CreateReprojectionCost(
-            camera.model_id, camera.params.size(), observation.xy),
-        loss_function,
-        pose_blocks.at(observation.image_id).q_xyzw,
-        pose_blocks.at(observation.image_id).t,
+    bundle_internal::AddBundleReprojectionResidual(
+        &problem, camera, observation.xy, reprojection_loss,
+        &pose_blocks.at(observation.image_id),
         point_blocks.at(observation.point3d_id).xyz,
         camera_blocks.at(image.camera_id).data());
   }
@@ -637,11 +595,10 @@ GlobalBundleAdjustmentSummary AdjustGlobalBundle(
                                      options.position_prior_stddev)
               : nullptr;
       problem.AddResidualBlock(
-          new ceres::AutoDiffCostFunction<PositionPriorCost, 3, 4, 3>(
+          new ceres::AutoDiffCostFunction<PositionPriorCost, 3, 7>(
               new PositionPriorCost(*image.prior_position,
                                     1.0 / options.position_prior_stddev)),
-          loss, pose_blocks.at(image_id).q_xyzw,
-          pose_blocks.at(image_id).t);
+          loss, pose_blocks.at(image_id).values);
     }
   }
 
@@ -652,6 +609,11 @@ GlobalBundleAdjustmentSummary AdjustGlobalBundle(
   summary.solver_max_num_iterations = solver_options.max_num_iterations;
   summary.solver_gradient_tolerance = solver_options.gradient_tolerance;
   summary.num_scalar_residuals = problem.NumResiduals();
+  summary.profile.residuals = problem.NumResiduals();
+  summary.profile.gradient_tolerance = solver_options.gradient_tolerance;
+  summary.profile.max_iterations = solver_options.max_num_iterations;
+  summary.profile.problem_seconds = std::chrono::duration<double>(
+      std::chrono::steady_clock::now() - started).count();
 
   ceres::Solver::Summary solver_summary;
   VLOG(1) << "Global BA begin: images=" << pose_blocks.size()

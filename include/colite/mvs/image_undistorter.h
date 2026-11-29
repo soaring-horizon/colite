@@ -27,6 +27,25 @@ struct UndistortedImage {
   double valid_pixel_ratio = 0.0;
 };
 
+// Reuses the inverse map for images with the same source camera.
+class ImageUndistorter {
+ public:
+  ImageUndistorter(const Camera& camera,
+                   const ImageUndistortionOptions& options = {});
+  const Camera& OutputCamera() const { return camera_; }
+  double ValidPixelRatio() const { return valid_pixel_ratio_; }
+  cv::Mat Warp(const cv::Mat& image) const;
+  UndistortedImage Run(const cv::Mat& image) const;
+
+ private:
+  Camera camera_;
+  cv::Size source_size_;
+  cv::Mat map_x_;
+  cv::Mat map_y_;
+  cv::Mat valid_mask_;
+  double valid_pixel_ratio_ = 1.0;
+};
+
 Camera ComputeUndistortedCamera(
     const Camera& camera,
     const ImageUndistortionOptions& options = {});
