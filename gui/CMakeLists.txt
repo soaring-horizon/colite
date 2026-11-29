@@ -43,11 +43,11 @@ target_link_libraries(colite_gui PRIVATE colite_gui_core Qt5::Widgets Qt5::Concu
 set(gui_targets colite_gui_core colite_gui)
 if(COLITE_BUILD_TESTS)
   find_package(Qt5 5.15.2 EXACT REQUIRED COMPONENTS Test)
-  add_executable(colite_gui_tests tests/gui_tests.cpp)
+  add_executable(colite_gui_tests "${CMAKE_CURRENT_SOURCE_DIR}/../dev/test/gui/gui_tests.cpp")
   target_link_libraries(colite_gui_tests PRIVATE colite_gui_core Qt5::Test)
   add_test(NAME colite_gui_contracts COMMAND colite_gui_tests -o -,txt
     -o "${CMAKE_CURRENT_BINARY_DIR}/gui-contracts.xml,junitxml")
-  add_executable(colite_gui_ui_tests tests/ui_tests.cpp ${colite_gui_ui_sources})
+  add_executable(colite_gui_ui_tests "${CMAKE_CURRENT_SOURCE_DIR}/../dev/test/gui/ui_tests.cpp" ${colite_gui_ui_sources})
   target_link_libraries(colite_gui_ui_tests PRIVATE colite_gui_core Qt5::Widgets Qt5::Test OpenGL::GL)
   add_test(NAME colite_gui_inspection COMMAND colite_gui_ui_tests -o -,txt
     -o "${CMAKE_CURRENT_BINARY_DIR}/gui-inspection.xml,junitxml")

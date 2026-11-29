@@ -8,7 +8,7 @@ $COLITE --help
 $COLITE <command> --help
 ```
 
-统一使用 `colite <command>`。少数命令同时生成独立可执行文件，但参数相同。所有示例输出到新的 `output/<功能>_<场景>_<日期>/`，不要写入构建目录。
+统一使用 `colite <command>`。少数命令同时生成独立可执行文件，但参数相同。所有示例输出到新的 `dev/output/<功能>_<场景>_<日期>/`，不要写入构建目录。
 
 ## 命令总览
 
@@ -89,7 +89,7 @@ SfM 同义旧参数和别名已经移除，不提供兼容层。标准参数直�
 ### 特征提取
 
 ```bash
-$COLITE feature_extractor --image_path data/building-18 \
+$COLITE feature_extractor --image_path dev/data/building-18 \
   --Colite.workspace_path "$OUT/workspace" \
   --ImageReader.camera_model SIMPLE_RADIAL --ImageReader.single_camera 1 \
   --FeatureExtraction.type SIFT --FeatureExtraction.num_threads 8 \
@@ -173,7 +173,7 @@ $COLITE mapper --Colite.workspace_path "$OUT/workspace" --output_path "$OUT/spar
   --Mapper.ba_refine_focal_length 1 --Mapper.ba_refine_principal_point 0 \
   --Mapper.ba_refine_extra_params 1 --Colite.output_format both
 
-$COLITE recon_sfm --image_path data/building-18 --output_path "$OUT/sfm" \
+$COLITE recon_sfm --image_path dev/data/building-18 --output_path "$OUT/sfm" \
   --ImageReader.single_camera 1 --FeatureExtraction.type SIFT \
   --SiftExtraction.max_num_features 8192 --Colite.feature_extractor cuda_vlfeat \
   --FeatureMatching.type SIFT_BRUTEFORCE --FeatureMatching.use_gpu 1 \
@@ -408,10 +408,10 @@ MVS 使用共用的类型化参数表生成解析、help、默认值和阶段适
 ### 图像去畸变
 
 ```bash
-ROOT=output/mvs_single_building18_YYYYMMDD
+ROOT=dev/output/mvs_single_building18_YYYYMMDD
 $COLITE image_undistorter \
-  --image_path data/building-18 \
-  --input_path output/recon_sfm_building18_YYYYMMDD \
+  --image_path dev/data/building-18 \
+  --input_path dev/output/recon_sfm_building18_YYYYMMDD \
   --output_path "$ROOT" --output_type COLMAP \
   --max_image_size 1600 --num_threads 8
 ```
@@ -649,8 +649,8 @@ Poisson、Delaunay、纹理分别接受自身的 `*.num_threads`，不继承 Fus
 
 ```bash
 $COLITE recon_mvs \
-  --input_path output/recon_sfm_building18_YYYYMMDD \
-  --image_path data/building-18 --output_path output/recon_mvs_building18_YYYYMMDD \
+  --input_path dev/output/recon_sfm_building18_YYYYMMDD \
+  --image_path dev/data/building-18 --output_path dev/output/recon_mvs_building18_YYYYMMDD \
   --Colite.image_undistorter 1 --Colite.run_patch_match 1 --Colite.fuse_stereo 1 \
   --Colite.patch_match_backend cuda --PatchMatchStereo.geom_consistency 1 \
   --PatchMatchStereo.num_threads 8 --StereoFusion.num_threads 8 \
@@ -665,8 +665,8 @@ $COLITE recon_mvs \
 
 ```bash
 $COLITE recon_auto \
-  --image_path data/building-18 \
-  --output_path output/recon_auto_building18_YYYYMMDD \
+  --image_path dev/data/building-18 \
+  --output_path dev/output/recon_auto_building18_YYYYMMDD \
   --sfm.SiftExtraction.max_num_features 8192 \
   --mvs.Colite.patch_match_backend cuda \
   --mvs.PatchMatchStereo.num_iterations 3 \
@@ -683,8 +683,8 @@ $COLITE recon_auto \
 断点示例：
 
 ```bash
-$COLITE recon_auto --image_path data/building-18 --output_path "$OUT" --resume
-$COLITE recon_auto --image_path data/building-18 --output_path "$OUT" \
+$COLITE recon_auto --image_path dev/data/building-18 --output_path "$OUT" --resume
+$COLITE recon_auto --image_path dev/data/building-18 --output_path "$OUT" \
   --start_from stereo --stop_after fusion
 ```
 
@@ -702,9 +702,9 @@ $COLITE compare_colmap --reference_path converted --candidate_path converted \
 
 ```bash
 $COLITE compare_colmap \
-  --reference_path output/reference_colmap/sparse/0 \
-  --candidate_path output/recon_sfm_building18_YYYYMMDD \
-  --output_path output/compare_sfm_building18_YYYYMMDD
+  --reference_path dev/output/reference_colmap/sparse/0 \
+  --candidate_path dev/output/recon_sfm_building18_YYYYMMDD \
+  --output_path dev/output/compare_sfm_building18_YYYYMMDD
 ```
 
 输出 `summary.txt`、`image_diff.tsv`、`pose_diff.tsv`、`point_diff.tsv` 和 `pair_diff.tsv`。位姿先按共同相机中心估计 Sim(3)；独立模型点 ID 不可视为对应关系。
@@ -715,7 +715,7 @@ $COLITE compare_colmap \
 ```bash
 python3 scripts/check_colmap_model_interop.py \
   --colite "$COLITE" --colmap /path/to/colmap \
-  --output_path output/model_interop --input_path sparse/0
+  --output_path dev/output/model_interop --input_path sparse/0
 ```
 
 脚本独立解码 TXT/BIN，逐字段检查 `COLITE → COLMAP → COLITE`，保存模型、

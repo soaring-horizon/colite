@@ -8,7 +8,9 @@ __pycache__/
 *.pyc
 CMakeUserPresets.json
 /references/
+/dev/references/
 output/
 /data/
+/dev/data/
 /*.log
 /thirdparty/vcglib/
