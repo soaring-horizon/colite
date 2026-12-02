@@ -1766,6 +1766,13 @@ TEST(PatchMatchBackendTest, CudaBackendReusesWorkspaceResources) {
   EXPECT_GT(first->summary.cuda_workspace_texture_allocations, 0U);
   EXPECT_GT(first->summary.cuda_workspace_buffer_allocations, 0U);
 
+  const std::vector<DenseDepthMap> mismatched_depths{
+      DenseDepthMap(4, 4), DenseDepthMap(4, 4)};
+  request.source_depth_maps = &mismatched_depths;
+  EXPECT_FALSE(RunCudaPatchMatchStereo(request, &unavailable_reason));
+  EXPECT_NE(unavailable_reason.find("source depth dimensions"), std::string::npos);
+  request.source_depth_maps = nullptr;
+
   const std::optional<PatchMatchStereoResult> second =
       RunCudaPatchMatchStereo(request, &unavailable_reason);
   ASSERT_TRUE(second.has_value()) << unavailable_reason;
@@ -1850,6 +1857,8 @@ TEST(PatchMatchBackendTest, CudaBackendAppliesAdaptivePerturbationShrinkOnDevice
   ASSERT_EQ(result->summary.update_ratios.size(), 2U);
   ASSERT_EQ(result->summary.depth_radii.size(), 2U);
   ASSERT_EQ(result->summary.normal_radii_degrees.size(), 2U);
+  EXPECT_EQ(result->summary.num_top_down_sweeps, 2U);
+  EXPECT_EQ(result->summary.num_bottom_up_sweeps, 2U);
   EXPECT_EQ(result->summary.cuda_iteration_counter_readbacks, 1U);
   EXPECT_LT(result->summary.update_ratios.front(),
             options.adaptive_perturbation_min_update_ratio);
