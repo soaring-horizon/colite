@@ -162,27 +162,41 @@ void DownsizeDepthNormalMaps(std::size_t max_width, std::size_t max_height,
                0, 0, cv::INTER_LINEAR);
     return result;
   };
-  const cv::Mat depth_pixels(static_cast<int>(depth->Height()),
-      static_cast<int>(depth->Width()), CV_32F, depth->MutableData().data());
-  cv::Mat normal_pixels(depth_pixels.size(), CV_32FC3);
+  const cv::Size input_size(static_cast<int>(depth->Width()),
+                            static_cast<int>(depth->Height()));
+  cv::Mat depth_pixels = cv::Mat::zeros(input_size, CV_32F);
+  cv::Mat normal_pixels = cv::Mat::zeros(input_size, CV_32FC3);
+  cv::Mat depth_valid = cv::Mat::zeros(input_size, CV_32F);
+  cv::Mat normal_valid = cv::Mat::zeros(input_size, CV_32F);
   for (std::size_t row = 0; row < depth->Height(); ++row) {
     for (std::size_t col = 0; col < depth->Width(); ++col) {
+      const float value = depth->Get(row, col);
+      if (!IsValidDepthValue(value)) continue;
+      depth_pixels.at<float>(row, col) = value;
+      depth_valid.at<float>(row, col) = 1.0F;
       const auto normal = normals->Get(row, col);
+      if (!IsValidNormalValue(normal)) continue;
       normal_pixels.at<cv::Vec3f>(row, col) = {normal.x(), normal.y(), normal.z()};
+      normal_valid.at<float>(row, col) = 1.0F;
     }
   }
   const auto resized_depth = downsample(depth_pixels);
   const auto resized_normal = downsample(normal_pixels);
+  const auto depth_support = downsample(depth_valid);
+  const auto normal_support = downsample(normal_valid);
   DenseDepthMap output_depth(width, height);
-  std::copy_n(resized_depth.ptr<float>(), width * height, output_depth.MutableData().begin());
-  output_depth.RecomputeDepthRange();
   NormalMap output_normal(width, height);
   for (std::size_t row = 0; row < height; ++row) {
     for (std::size_t col = 0; col < width; ++col) {
+      const float support = depth_support.at<float>(row, col);
+      if (support < 0.5F) continue;
+      output_depth.Set(row, col, resized_depth.at<float>(row, col) / support);
+      if (normal_support.at<float>(row, col) < 0.5F) continue;
       const auto value = resized_normal.at<cv::Vec3f>(row, col);
       output_normal.SetNormalized(row, col, Eigen::Vector3f(value[0], value[1], value[2]));
     }
   }
+  output_depth.RecomputeDepthRange();
   *depth = std::move(output_depth);
   *normals = std::move(output_normal);
 }

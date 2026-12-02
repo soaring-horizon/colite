@@ -266,6 +266,25 @@ TEST(DenseMapIoTest, ReadsColmapDepthAndNormalBinaryMaps) {
   EXPECT_FLOAT_EQ(normal.Get(1, 0).x(), 1.0F);
 }
 
+TEST(DenseMapIoTest, DownsizingPreservesDepthNextToInvalidPixels) {
+  DenseDepthMap depth(6, 2);
+  NormalMap normals(6, 2);
+  for (std::size_t row = 0; row < 2; ++row) {
+    for (std::size_t col = 0; col < 3; ++col) {
+      depth.Set(row, col, 8.0F);
+      normals.SetNormalized(row, col, Eigen::Vector3f(0, 0, -1));
+    }
+    depth.Set(row, 3, std::numeric_limits<float>::quiet_NaN());
+  }
+  DownsizeDepthNormalMaps(3, 1, &depth, &normals);
+  ASSERT_EQ(depth.Width(), 3U);
+  EXPECT_FLOAT_EQ(depth.Get(0, 0), 8.0F);
+  EXPECT_FLOAT_EQ(depth.Get(0, 1), 8.0F);
+  EXPECT_FLOAT_EQ(depth.Get(0, 2), 0.0F);
+  EXPECT_FLOAT_EQ(normals.Get(0, 1).z(), -1.0F);
+  EXPECT_FALSE(normals.IsValid(0, 2));
+}
+
 TEST(DenseMapIoTest, ReadsCrLfBinaryHeaderAndRejectsShortPayload) {
   const auto path =
       std::filesystem::temp_directory_path() / "colite_depth_crlf_test.bin";
