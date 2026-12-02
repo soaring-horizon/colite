@@ -497,7 +497,9 @@ DenseTriangleMeshStats ComputeDenseTriangleMeshStats(
 
 void WriteDenseTriangleMeshPly(const std::filesystem::path& path,
                                const DenseTriangleMesh& mesh) {
-  std::filesystem::create_directories(path.parent_path());
+  if (!path.parent_path().empty()) {
+    std::filesystem::create_directories(path.parent_path());
+  }
   std::ofstream file(path);
   if (!file) {
     throw std::runtime_error("Failed to write dense triangle mesh: " +

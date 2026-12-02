@@ -11,6 +11,8 @@
 #include <tuple>
 #include <opencv2/imgproc.hpp>
 
+#include "map_stream.h"
+
 namespace colite::mvs {
 namespace {
 
@@ -41,6 +43,15 @@ void RequireBinaryStream(bool condition, const std::filesystem::path& path) {
     throw std::runtime_error("Invalid binary dense map file: " +
                              path.string());
   }
+}
+
+void RequireMapPayload(std::ifstream& file, std::size_t width,
+                       std::size_t height, std::size_t bytes_per_pixel,
+                       const std::filesystem::path& path) {
+  const auto pixels = CheckedMapPixelCount(width, height);
+  RequireStream(pixels == 0 ||
+                    pixels <= RemainingMapBytes(file) / bytes_per_pixel,
+                path);
 }
 
 std::pair<std::size_t, std::size_t> ReadColmapDenseMapHeader(
@@ -184,7 +195,7 @@ DenseDepthMap::DenseDepthMap(std::size_t width,
       height_(height),
       depth_min_(depth_min),
       depth_max_(depth_max),
-      data_(width * height, 0.0F) {}
+      data_(CheckedMapPixelCount(width, height), 0.0F) {}
 
 float DenseDepthMap::DepthMin() const {
   return depth_min_;
@@ -247,7 +258,7 @@ std::vector<float>& DenseDepthMap::MutableData() {
 NormalMap::NormalMap(std::size_t width, std::size_t height)
     : width_(width),
       height_(height),
-      data_(width * height, Eigen::Vector3f::Zero()) {}
+      data_(CheckedMapPixelCount(width, height), Eigen::Vector3f::Zero()) {}
 
 void NormalMap::Resize(std::size_t width, std::size_t height) {
   width_ = width;
@@ -287,7 +298,8 @@ std::vector<Eigen::Vector3f>& NormalMap::MutableData() {
 DenseCostMap::DenseCostMap(std::size_t width,
                            std::size_t height,
                            float invalid_cost)
-    : width_(width), height_(height), data_(width * height, invalid_cost) {}
+    : width_(width), height_(height),
+      data_(CheckedMapPixelCount(width, height), invalid_cost) {}
 
 void DenseCostMap::Resize(std::size_t width,
                           std::size_t height,
@@ -318,7 +330,9 @@ std::vector<float>& DenseCostMap::MutableData() {
 
 void WriteDenseDepthMapText(const std::filesystem::path& path,
                             const DenseDepthMap& depth_map) {
-  std::filesystem::create_directories(path.parent_path());
+  if (!path.parent_path().empty()) {
+    std::filesystem::create_directories(path.parent_path());
+  }
   std::ofstream file(path);
   if (!file) {
     throw std::runtime_error("Failed to write dense depth map: " +
@@ -341,7 +355,7 @@ void WriteDenseDepthMapText(const std::filesystem::path& path,
 }
 
 DenseDepthMap ReadDenseDepthMapText(const std::filesystem::path& path) {
-  std::ifstream file(path);
+  std::ifstream file(path, std::ios::binary);
   if (!file) {
     throw std::runtime_error("Failed to read dense depth map: " +
                              path.string());
@@ -358,6 +372,7 @@ DenseDepthMap ReadDenseDepthMapText(const std::filesystem::path& path) {
   float depth_max = -1.0F;
   file >> width >> height >> depth_min >> depth_max;
   RequireStream(static_cast<bool>(file), path);
+  RequireMapPayload(file, width, height, 1, path);
 
   DenseDepthMap depth_map(width, height, depth_min, depth_max);
   for (std::size_t row = 0; row < height; ++row) {
@@ -373,7 +388,9 @@ DenseDepthMap ReadDenseDepthMapText(const std::filesystem::path& path) {
 
 void WriteDenseDepthMapBinary(const std::filesystem::path& path,
                               const DenseDepthMap& depth_map) {
-  std::filesystem::create_directories(path.parent_path());
+  if (!path.parent_path().empty()) {
+    std::filesystem::create_directories(path.parent_path());
+  }
   std::ofstream file(path, std::ios::binary);
   if (!file) {
     throw std::runtime_error("Failed to write binary dense depth map: " +
@@ -401,6 +418,7 @@ DenseDepthMap ReadDenseDepthMapBinary(const std::filesystem::path& path) {
 
   if (std::isdigit(static_cast<unsigned char>(file.peek())) != 0) {
     const auto [width, height] = ReadColmapDenseMapHeader(file, 1, path);
+    RequireMapPayload(file, width, height, sizeof(float), path);
     DenseDepthMap depth_map(width, height);
     std::vector<float>& values = depth_map.MutableData();
     file.read(reinterpret_cast<char*>(values.data()),
@@ -422,8 +440,8 @@ DenseDepthMap ReadDenseDepthMapBinary(const std::filesystem::path& path) {
   float depth_min = -1.0F;
   float depth_max = -1.0F;
   file >> width >> height >> depth_min >> depth_max;
-  RequireBinaryStream(static_cast<bool>(file), path);
-  file.get();
+  RequireBinaryStream(ReadMapHeaderLineEnding(file), path);
+  RequireMapPayload(file, width, height, sizeof(float), path);
 
   DenseDepthMap depth_map(width, height, depth_min, depth_max);
   if (!depth_map.Data().empty()) {
@@ -437,7 +455,9 @@ DenseDepthMap ReadDenseDepthMapBinary(const std::filesystem::path& path) {
 
 void WriteNormalMapText(const std::filesystem::path& path,
                         const NormalMap& normal_map) {
-  std::filesystem::create_directories(path.parent_path());
+  if (!path.parent_path().empty()) {
+    std::filesystem::create_directories(path.parent_path());
+  }
   std::ofstream file(path);
   if (!file) {
     throw std::runtime_error("Failed to write normal map: " + path.string());
@@ -459,7 +479,7 @@ void WriteNormalMapText(const std::filesystem::path& path,
 }
 
 NormalMap ReadNormalMapText(const std::filesystem::path& path) {
-  std::ifstream file(path);
+  std::ifstream file(path, std::ios::binary);
   if (!file) {
     throw std::runtime_error("Failed to read normal map: " + path.string());
   }
@@ -473,6 +493,7 @@ NormalMap ReadNormalMapText(const std::filesystem::path& path) {
   std::size_t height = 0;
   file >> width >> height;
   RequireStream(static_cast<bool>(file), path);
+  RequireMapPayload(file, width, height, 3, path);
 
   NormalMap normal_map(width, height);
   for (std::size_t row = 0; row < height; ++row) {
@@ -488,7 +509,9 @@ NormalMap ReadNormalMapText(const std::filesystem::path& path) {
 
 void WriteNormalMapBinary(const std::filesystem::path& path,
                           const NormalMap& normal_map) {
-  std::filesystem::create_directories(path.parent_path());
+  if (!path.parent_path().empty()) {
+    std::filesystem::create_directories(path.parent_path());
+  }
   std::ofstream file(path, std::ios::binary);
   if (!file) {
     throw std::runtime_error("Failed to write binary normal map: " +
@@ -517,6 +540,7 @@ NormalMap ReadNormalMapBinary(const std::filesystem::path& path) {
 
   if (std::isdigit(static_cast<unsigned char>(file.peek())) != 0) {
     const auto [width, height] = ReadColmapDenseMapHeader(file, 3, path);
+    RequireMapPayload(file, width, height, 3 * sizeof(float), path);
     NormalMap normal_map(width, height);
     std::vector<Eigen::Vector3f>& values = normal_map.MutableData();
     // COLMAP stores multi-channel Mat data one complete channel at a time,
@@ -543,8 +567,8 @@ NormalMap ReadNormalMapBinary(const std::filesystem::path& path) {
   std::size_t width = 0;
   std::size_t height = 0;
   file >> width >> height;
-  RequireBinaryStream(static_cast<bool>(file), path);
-  file.get();
+  RequireBinaryStream(ReadMapHeaderLineEnding(file), path);
+  RequireMapPayload(file, width, height, sizeof(Eigen::Vector3f), path);
 
   NormalMap normal_map(width, height);
   static_assert(sizeof(Eigen::Vector3f) == 3 * sizeof(float),
@@ -562,7 +586,9 @@ NormalMap ReadNormalMapBinary(const std::filesystem::path& path) {
 
 void WriteDenseCostMapText(const std::filesystem::path& path,
                            const DenseCostMap& cost_map) {
-  std::filesystem::create_directories(path.parent_path());
+  if (!path.parent_path().empty()) {
+    std::filesystem::create_directories(path.parent_path());
+  }
   std::ofstream file(path);
   if (!file) {
     throw std::runtime_error("Failed to write dense cost map: " +
@@ -583,7 +609,7 @@ void WriteDenseCostMapText(const std::filesystem::path& path,
 }
 
 DenseCostMap ReadDenseCostMapText(const std::filesystem::path& path) {
-  std::ifstream file(path);
+  std::ifstream file(path, std::ios::binary);
   if (!file) {
     throw std::runtime_error("Failed to read dense cost map: " + path.string());
   }
@@ -593,6 +619,7 @@ DenseCostMap ReadDenseCostMapText(const std::filesystem::path& path) {
   std::size_t height = 0;
   file >> magic >> version >> width >> height;
   RequireStream(magic == kCostMapMagic && version == kTextMapVersion, path);
+  RequireMapPayload(file, width, height, 1, path);
   DenseCostMap cost_map(width, height);
   for (std::size_t row = 0; row < height; ++row) {
     for (std::size_t col = 0; col < width; ++col) {
@@ -613,7 +640,9 @@ DenseCostMap ReadDenseCostMapText(const std::filesystem::path& path) {
 
 void WriteDenseCostMapBinary(const std::filesystem::path& path,
                              const DenseCostMap& cost_map) {
-  std::filesystem::create_directories(path.parent_path());
+  if (!path.parent_path().empty()) {
+    std::filesystem::create_directories(path.parent_path());
+  }
   std::ofstream file(path, std::ios::binary);
   if (!file) {
     throw std::runtime_error("Failed to write binary dense cost map: " +
@@ -642,7 +671,8 @@ DenseCostMap ReadDenseCostMapBinary(const std::filesystem::path& path) {
   file >> magic >> version >> width >> height;
   RequireBinaryStream(
       magic == kCostMapMagic && version == kBinaryMapVersion, path);
-  file.get();
+  RequireBinaryStream(ReadMapHeaderLineEnding(file), path);
+  RequireMapPayload(file, width, height, sizeof(float), path);
   DenseCostMap cost_map(width, height);
   if (!cost_map.Data().empty()) {
     std::vector<float>& values = cost_map.MutableData();

@@ -3014,6 +3014,11 @@ TEST(CpuPatchMatchGeometricConsistencyTest,
   EXPECT_EQ(loaded.Count(0, 1), 0U);
   EXPECT_EQ(loaded.Count(1, 2), 1U);
   EXPECT_EQ(loaded.SourceImageIds(1, 2).front(), 10U);
+  const auto graph_path = root / "graph.bin";
+  // Keep the text dimensions but truncate the final header delimiter.
+  std::filesystem::resize_file(graph_path, 5);
+  EXPECT_THROW(ReadConsistencyGraphColmapBinary(graph_path, image_ids_by_index),
+               std::runtime_error);
 }
 
 TEST(CpuPatchMatchGeometricFilterTest, FiltersPixelsWithoutEnoughConsistentSources) {
@@ -3343,6 +3348,11 @@ TEST(CpuStereoFusionTest, RoundTripsColmapPointsVisibilityBinary) {
       ReadPointsVisibilityColmapBinary(
           root / "points_visibility_masks.bin");
   EXPECT_EQ(loaded_masks, visibility);
+  const auto visibility_path = root / "points_visibility.bin";
+  std::filesystem::resize_file(visibility_path,
+                               std::filesystem::file_size(visibility_path) - 1);
+  EXPECT_THROW(ReadPointsVisibilityColmapBinary(visibility_path),
+               std::runtime_error);
 }
 
 TEST(CpuStereoFusionTest, RecordsFusionErrorSamplesForThresholdTuning) {

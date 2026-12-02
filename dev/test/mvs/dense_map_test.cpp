@@ -266,6 +266,21 @@ TEST(DenseMapIoTest, ReadsColmapDepthAndNormalBinaryMaps) {
   EXPECT_FLOAT_EQ(normal.Get(1, 0).x(), 1.0F);
 }
 
+TEST(DenseMapIoTest, ReadsCrLfBinaryHeaderAndRejectsShortPayload) {
+  const auto path =
+      std::filesystem::temp_directory_path() / "colite_depth_crlf_test.bin";
+  {
+    std::ofstream file(path, std::ios::binary);
+    file << "COLITE_DEPTH_MAP_BINARY 1\r\n1 1 0.5 8\r\n";
+    const float depth = 1.5F;
+    file.write(reinterpret_cast<const char*>(&depth), sizeof(depth));
+  }
+  EXPECT_FLOAT_EQ(ReadDenseDepthMapBinary(path).Get(0, 0), 1.5F);
+  std::filesystem::resize_file(path, std::filesystem::file_size(path) - 1);
+  EXPECT_THROW(ReadDenseDepthMapBinary(path), std::runtime_error);
+  std::filesystem::remove(path);
+}
+
 TEST(DenseMapIoTest, WritesCostMapAsDebugText) {
   const std::filesystem::path root =
       std::filesystem::temp_directory_path() / "colite_cost_map_io_test";

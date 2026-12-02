@@ -1,4 +1,6 @@
 #include "colite/mvs/patch_match.h"
+
+#include "map_stream.h"
 #include "colite/mvs/patch_match_likelihood.h"
 
 #include <algorithm>
@@ -1260,7 +1262,7 @@ std::optional<FusionObservation> ProjectFusionObservationToSource(
 }  // namespace
 
 ConsistencyGraph::ConsistencyGraph(std::size_t width, std::size_t height)
-    : width_(width), height_(height), data_(width * height) {}
+    : width_(width), height_(height), data_(CheckedMapPixelCount(width, height)) {}
 
 std::size_t ConsistencyGraph::Width() const {
   return width_;
@@ -1425,7 +1427,8 @@ ConsistencyGraph ConsistencyGraph::FromCompactData(
     std::size_t height,
     std::vector<std::size_t> offsets,
     std::vector<ImageId> image_ids) {
-  if (offsets.size() != width * height + 1 || offsets.empty() ||
+  const auto num_pixels = CheckedMapPixelCount(width, height);
+  if (offsets.empty() || offsets.size() - 1 != num_pixels ||
       offsets.front() != 0 || offsets.back() != image_ids.size() ||
       !std::is_sorted(offsets.begin(), offsets.end()) ||
       offsets.back() > std::numeric_limits<std::uint32_t>::max()) {
@@ -1445,8 +1448,8 @@ ConsistencyGraph ConsistencyGraph::FromCompactData(
     std::size_t height,
     std::vector<std::uint32_t> offsets,
     std::vector<ImageId> image_ids) {
-  const std::size_t num_pixels = width * height;
-  if (offsets.size() != num_pixels + 1 || offsets.front() != 0 ||
+  const std::size_t num_pixels = CheckedMapPixelCount(width, height);
+  if (offsets.empty() || offsets.size() - 1 != num_pixels || offsets.front() != 0 ||
       offsets.back() != image_ids.size() ||
       !std::is_sorted(offsets.begin(), offsets.end())) {
     throw std::invalid_argument("Invalid compact consistency graph data.");
@@ -1482,7 +1485,9 @@ std::size_t ConsistencyGraph::Offset(std::size_t row, std::size_t col) const {
 
 void WriteConsistencyGraphBinary(const std::filesystem::path& path,
                                  const ConsistencyGraph& consistency_graph) {
-  std::filesystem::create_directories(path.parent_path());
+  if (!path.parent_path().empty()) {
+    std::filesystem::create_directories(path.parent_path());
+  }
   std::ofstream file(path, std::ios::binary);
   if (!file) {
     throw std::runtime_error("Failed to write binary consistency graph: " +
@@ -1568,10 +1573,11 @@ ConsistencyGraph ReadConsistencyGraphBinary(const std::filesystem::path& path) {
   std::size_t width = 0;
   std::size_t height = 0;
   file >> width >> height;
-  RequireConsistencyGraphStream(static_cast<bool>(file), path);
-  file.get();
+  RequireConsistencyGraphStream(ReadMapHeaderLineEnding(file), path);
 
-  const std::size_t num_pixels = width * height;
+  const std::size_t num_pixels = CheckedMapPixelCount(width, height);
+  RequireConsistencyGraphStream(
+      num_pixels < std::numeric_limits<std::size_t>::max(), path);
   if (version == kConsistencyGraphBinaryVersion) {
     std::uint64_t num_source_ids_u64 = 0;
     file.read(reinterpret_cast<char*>(&num_source_ids_u64),
@@ -1581,7 +1587,13 @@ ConsistencyGraph ReadConsistencyGraphBinary(const std::filesystem::path& path) {
             num_source_ids_u64 <=
                 std::numeric_limits<std::uint32_t>::max(),
         path);
-    std::vector<std::uint32_t> compact_offsets(num_pixels + 1);
+    const auto remaining = RemainingMapBytes(file);
+    const std::size_t offset_count = num_pixels + 1;
+    RequireConsistencyGraphStream(offset_count <= remaining / sizeof(std::uint32_t), path);
+    const auto source_bytes = remaining -
+        static_cast<std::uintmax_t>(offset_count) * sizeof(std::uint32_t);
+    RequireConsistencyGraphStream(num_source_ids_u64 <= source_bytes / sizeof(ImageId), path);
+    std::vector<std::uint32_t> compact_offsets(offset_count);
     if (!compact_offsets.empty()) {
       file.read(reinterpret_cast<char*>(compact_offsets.data()),
                 static_cast<std::streamsize>(compact_offsets.size() *
@@ -1605,18 +1617,16 @@ ConsistencyGraph ReadConsistencyGraphBinary(const std::filesystem::path& path) {
         width, height, std::move(compact_offsets), std::move(source_ids));
   }
 
-  const std::streampos data_start = file.tellg();
-  file.seekg(0, std::ios::end);
-  const std::streamoff data_bytes = file.tellg() - data_start;
+  const auto data_bytes = RemainingMapBytes(file);
   RequireConsistencyGraphStream(
-      data_bytes >=
-          static_cast<std::streamoff>(num_pixels * sizeof(std::uint32_t)) &&
-          data_bytes % static_cast<std::streamoff>(sizeof(std::uint32_t)) == 0,
+      num_pixels <= data_bytes / sizeof(std::uint32_t) &&
+          data_bytes % sizeof(std::uint32_t) == 0 &&
+          data_bytes <= static_cast<std::uintmax_t>(
+              std::numeric_limits<std::streamsize>::max()),
       path);
   const std::size_t num_source_ids =
       static_cast<std::size_t>(data_bytes) / sizeof(std::uint32_t) -
       num_pixels;
-  file.seekg(data_start);
   std::vector<std::uint32_t> words(
       static_cast<std::size_t>(data_bytes) / sizeof(std::uint32_t));
   if (!words.empty()) {
@@ -1656,7 +1666,9 @@ void WriteConsistencyGraphColmapBinary(
     const std::filesystem::path& path,
     const ConsistencyGraph& consistency_graph,
     const std::vector<ImageId>& image_ids_by_index) {
-  std::filesystem::create_directories(path.parent_path());
+  if (!path.parent_path().empty()) {
+    std::filesystem::create_directories(path.parent_path());
+  }
   std::ofstream file(path, std::ios::binary);
   if (!file) {
     throw std::runtime_error("Failed to write COLMAP consistency graph: " +
@@ -1691,20 +1703,16 @@ ConsistencyGraph ReadConsistencyGraphColmapBinary(
   text_file >> height >> delimiter;
   RequireConsistencyGraphStream(delimiter == '&', path);
   text_file >> depth >> delimiter;
-  RequireConsistencyGraphStream(delimiter == '&' && width > 0 && height > 0 &&
-                                    depth == 1,
+  RequireConsistencyGraphStream(static_cast<bool>(text_file) &&
+                                    delimiter == '&' && width > 0 &&
+                                    height > 0 && depth == 1,
                                 path);
-  const std::streampos data_start = text_file.tellg();
-  text_file.seekg(0, std::ios::end);
-  const std::streamoff num_bytes = text_file.tellg() - data_start;
-  RequireConsistencyGraphStream(num_bytes >= 0 &&
-                                    num_bytes %
-                                            static_cast<std::streamoff>(
-                                                sizeof(int)) ==
-                                        0,
+  const auto num_bytes = RemainingMapBytes(text_file);
+  RequireConsistencyGraphStream(num_bytes % sizeof(int) == 0 &&
+                                    num_bytes <= static_cast<std::uintmax_t>(
+                                        std::numeric_limits<std::streamsize>::max()),
                                 path);
   std::vector<int> data(static_cast<std::size_t>(num_bytes) / sizeof(int));
-  text_file.seekg(data_start);
   if (!data.empty()) {
     text_file.read(reinterpret_cast<char*>(data.data()),
                    static_cast<std::streamsize>(num_bytes));
@@ -1718,7 +1726,9 @@ void WritePointsVisibilityColmapBinary(
     const std::filesystem::path& path,
     const std::vector<std::vector<std::uint32_t>>& points_visibility,
     const std::vector<std::uint32_t>& image_indices) {
-  std::filesystem::create_directories(path.parent_path());
+  if (!path.parent_path().empty()) {
+    std::filesystem::create_directories(path.parent_path());
+  }
   std::ofstream file(path, std::ios::binary);
   if (!file) {
     throw std::runtime_error("Failed to write COLMAP points visibility: " +
@@ -1749,7 +1759,9 @@ void WritePointsVisibilityColmapBinary(
     const std::filesystem::path& path,
     const std::vector<std::uint64_t>& points_visibility_masks,
     const std::vector<std::uint32_t>& image_indices) {
-  std::filesystem::create_directories(path.parent_path());
+  if (!path.parent_path().empty()) {
+    std::filesystem::create_directories(path.parent_path());
+  }
   std::ofstream file(path, std::ios::binary);
   if (!file) {
     throw std::runtime_error("Failed to write COLMAP points visibility: " +
@@ -1796,8 +1808,17 @@ std::vector<std::vector<std::uint32_t>> ReadPointsVisibilityColmapBinary(
     throw std::runtime_error("Invalid COLMAP points visibility: " +
                              path.string());
   }
-  std::vector<std::vector<std::uint32_t>> points_visibility(
-      static_cast<std::size_t>(num_points));
+  auto remaining = RemainingMapBytes(file);
+  if (num_points > remaining / sizeof(std::uint32_t)) {
+    throw std::runtime_error("COLMAP visibility point count exceeds file data: " +
+                             path.string());
+  }
+  std::vector<std::vector<std::uint32_t>> points_visibility;
+  if (num_points > points_visibility.max_size()) {
+    throw std::runtime_error("COLMAP visibility point count exceeds the size limit: " +
+                             path.string());
+  }
+  points_visibility.resize(static_cast<std::size_t>(num_points));
   for (std::uint64_t point_idx = 0; point_idx < num_points; ++point_idx) {
     std::uint32_t num_visible_images = 0;
     file.read(reinterpret_cast<char*>(&num_visible_images),
@@ -1806,6 +1827,15 @@ std::vector<std::vector<std::uint32_t>> ReadPointsVisibilityColmapBinary(
       throw std::runtime_error("Invalid COLMAP points visibility: " +
                                path.string());
     }
+    remaining -= sizeof(num_visible_images);
+    const auto headers_remaining = num_points - point_idx - 1;
+    if (num_visible_images + headers_remaining >
+        remaining / sizeof(std::uint32_t)) {
+      throw std::runtime_error("COLMAP visible image count exceeds file data: " +
+                               path.string());
+    }
+    remaining -= static_cast<std::uintmax_t>(num_visible_images) *
+                 sizeof(std::uint32_t);
     std::vector<std::uint32_t>& visibility =
         points_visibility[static_cast<std::size_t>(point_idx)];
     visibility.resize(num_visible_images);
