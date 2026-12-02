@@ -4,9 +4,9 @@
 #include <algorithm>
 #include <array>
 #include <limits>
-#include <cstdint>
-#include <set>
+#include <random>
 #include <stdexcept>
+#include <utility>
 
 #include <Eigen/Geometry>
 
@@ -144,16 +144,14 @@ PositionPriorAlignmentSummary AlignReconstructionToPositionPriors(
         !image.prior_position.has_value()) {
       continue;
     }
-    source.push_back(image.cam_from_world->CameraCenter());
+    const auto center = image.cam_from_world->CameraCenter();
+    if (!center.allFinite() || !image.prior_position->allFinite()) continue;
+    source.push_back(center);
     target.push_back(*image.prior_position);
   }
   summary.num_priors = source.size();
-  SimilarityTransform3 transform =
-      EstimateSimilarityTransform(source, target, true);
-  if (!transform.valid) return summary;
-
-  std::vector<Eigen::Vector3d> inlier_source;
-  std::vector<Eigen::Vector3d> inlier_target;
+  if (source.size() < 3) return summary;
+  SimilarityTransform3 transform = EstimateSimilarityTransform(source, target, true);
   const double threshold = std::isfinite(max_error) && max_error > 0.0
                                ? max_error
                                : std::numeric_limits<double>::infinity();
@@ -161,29 +159,32 @@ PositionPriorAlignmentSummary AlignReconstructionToPositionPriors(
     std::vector<std::size_t> indices;
     if (!candidate.valid) return indices;
     for (std::size_t idx = 0; idx < source.size(); ++idx) {
-      if ((candidate.TransformPoint(source[idx]) - target[idx]).norm() <=
-          threshold) {
+      const double error = (candidate.TransformPoint(source[idx]) - target[idx]).norm();
+      if (std::isfinite(error) && error <= threshold) {
         indices.push_back(idx);
       }
     }
     return indices;
   };
   std::vector<std::size_t> best_inliers = collect_inliers(transform);
-  if (source.size() > 3 && best_inliers.size() < source.size()) {
-    std::uint64_t state = 0x243f6a8885a308d3ULL;
-    const std::size_t hypotheses = std::min<std::size_t>(512, source.size() * 8);
-    for (std::size_t hypothesis = 0; hypothesis < hypotheses; ++hypothesis) {
-      std::set<std::size_t> sample;
-      while (sample.size() < 3) {
-        state = state * 6364136223846793005ULL + 1442695040888963407ULL;
-        sample.insert(state % source.size());
-      }
-      std::vector<Eigen::Vector3d> sample_source;
-      std::vector<Eigen::Vector3d> sample_target;
-      for (const std::size_t idx : sample) {
-        sample_source.push_back(source[idx]);
-        sample_target.push_back(target[idx]);
-      }
+  const bool needs_sampling = source.size() > 3 && best_inliers.size() < source.size();
+  if (needs_sampling) {
+    std::mt19937 rng(0x243f6a88);
+    const auto last = source.size() - 1;
+    const std::size_t hypotheses = std::min<std::size_t>(64, source.size()) * 8;
+    for (std::size_t hypothesis = 0;
+         hypothesis < hypotheses && best_inliers.size() < source.size(); ++hypothesis) {
+      // Draw distinct indices without bias from a low-bit modulo operation.
+      const auto first = std::uniform_int_distribution<std::size_t>(0, last)(rng);
+      auto second = std::uniform_int_distribution<std::size_t>(0, last - 1)(rng);
+      if (second >= first) ++second;
+      auto third = std::uniform_int_distribution<std::size_t>(0, last - 2)(rng);
+      if (third >= std::min(first, second)) ++third;
+      if (third >= std::max(first, second)) ++third;
+      const std::vector<Eigen::Vector3d> sample_source{
+          source[first], source[second], source[third]};
+      const std::vector<Eigen::Vector3d> sample_target{
+          target[first], target[second], target[third]};
       const SimilarityTransform3 candidate =
           EstimateSimilarityTransform(sample_source, sample_target, true);
       const std::vector<std::size_t> inliers = collect_inliers(candidate);
@@ -193,35 +194,32 @@ PositionPriorAlignmentSummary AlignReconstructionToPositionPriors(
       }
     }
   }
-  for (const std::size_t idx : best_inliers) {
-    inlier_source.push_back(source[idx]);
-    inlier_target.push_back(target[idx]);
+  if (best_inliers.size() < 3) return summary;
+  if (needs_sampling) {
+    std::vector<Eigen::Vector3d> inlier_source, inlier_target;
+    inlier_source.reserve(best_inliers.size());
+    inlier_target.reserve(best_inliers.size());
+    for (const auto idx : best_inliers) {
+      inlier_source.push_back(source[idx]);
+      inlier_target.push_back(target[idx]);
+    }
+    const auto refined = EstimateSimilarityTransform(inlier_source, inlier_target, true);
+    auto refined_inliers = collect_inliers(refined);
+    if (refined_inliers.size() >= best_inliers.size()) {
+      transform = refined;
+      best_inliers = std::move(refined_inliers);
+    }
   }
-  if (inlier_source.size() >= 3 && inlier_source.size() < source.size()) {
-    const SimilarityTransform3 refined =
-        EstimateSimilarityTransform(inlier_source, inlier_target, true);
-    if (refined.valid) transform = refined;
-  }
-  if (inlier_source.size() < 3) return summary;
 
   TransformReconstruction(transform, reconstruction);
   double total_error = 0.0;
-  std::size_t count = 0;
-  for (const ImageId image_id : reconstruction->RegisteredImageIds()) {
-    const Image& image = reconstruction->GetImage(image_id);
-    if (image.cam_from_world.has_value() && image.prior_position.has_value()) {
-      const double error =
-          (image.cam_from_world->CameraCenter() - *image.prior_position).norm();
-      if (error <= threshold) {
-        total_error += error;
-        ++count;
-      }
-    }
+  for (const auto idx : best_inliers) {
+    total_error += (transform.TransformPoint(source[idx]) - target[idx]).norm();
   }
   summary.success = true;
-  summary.num_inliers = count;
+  summary.num_inliers = best_inliers.size();
   summary.scale = transform.scale;
-  summary.mean_error = count == 0 ? -1.0 : total_error / count;
+  summary.mean_error = total_error / best_inliers.size();
   return summary;
 }
 

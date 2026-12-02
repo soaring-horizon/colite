@@ -70,7 +70,7 @@ TEST(GlobalMapperTest, RunsViewGraphPositioningTriangulationPipeline) {
   Reconstruction reconstruction;
   const Camera camera = MakeCamera();
   reconstruction.AddCamera(camera);
-  const std::vector<double> centers{0.0, 1.0, 2.0};
+  const std::vector<double> centers{-8.0, -7.0, 0.0, 1.0, 2.0};
   const std::vector<Eigen::Vector3d> points = ScenePoints();
   MatchGraph graph;
   for (std::size_t idx = 0; idx < centers.size(); ++idx) {
@@ -84,10 +84,12 @@ TEST(GlobalMapperTest, RunsViewGraphPositioningTriangulationPipeline) {
   }
   SetVerifiedGeometry(&graph, 1, 2,
                       MakeGeometry(centers[0], centers[1], points.size()));
-  SetVerifiedGeometry(&graph, 2, 3,
-                      MakeGeometry(centers[1], centers[2], points.size()));
-  SetVerifiedGeometry(&graph, 1, 3,
-                      MakeGeometry(centers[0], centers[2], points.size()));
+  SetVerifiedGeometry(&graph, 3, 4,
+                      MakeGeometry(centers[2], centers[3], points.size()));
+  SetVerifiedGeometry(&graph, 4, 5,
+                      MakeGeometry(centers[3], centers[4], points.size()));
+  SetVerifiedGeometry(&graph, 3, 5,
+                      MakeGeometry(centers[2], centers[4], points.size()));
 
   GlobalMappingOptions options;
   options.view_graph.min_num_inliers = 8;
@@ -97,6 +99,7 @@ TEST(GlobalMapperTest, RunsViewGraphPositioningTriangulationPipeline) {
       RunGlobalMapping(graph, options, &reconstruction);
 
   ASSERT_TRUE(summary.success) << summary.message;
+  EXPECT_EQ(summary.anchor_image_id, 3U);
   EXPECT_EQ(summary.num_registered_images, 3U);
   EXPECT_GE(summary.num_points3d, points.size() / 2);
   EXPECT_TRUE(summary.fixed_rotation_bundle_adjustment.success);
@@ -104,10 +107,12 @@ TEST(GlobalMapperTest, RunsViewGraphPositioningTriangulationPipeline) {
   EXPECT_TRUE(summary.observation_filter.success);
   EXPECT_TRUE(summary.bundle_adjustment.success);
   EXPECT_EQ(reconstruction.RegisteredImageIds().size(), 3U);
-  EXPECT_GT(reconstruction.GetImage(2).cam_from_world->CameraCenter().x(),
-            reconstruction.GetImage(1).cam_from_world->CameraCenter().x());
-  EXPECT_GT(reconstruction.GetImage(3).cam_from_world->CameraCenter().x(),
-            reconstruction.GetImage(2).cam_from_world->CameraCenter().x());
+  EXPECT_FALSE(reconstruction.GetImage(1).registered);
+  EXPECT_FALSE(reconstruction.GetImage(2).registered);
+  EXPECT_GT(reconstruction.GetImage(4).cam_from_world->CameraCenter().x(),
+            reconstruction.GetImage(3).cam_from_world->CameraCenter().x());
+  EXPECT_GT(reconstruction.GetImage(5).cam_from_world->CameraCenter().x(),
+            reconstruction.GetImage(4).cam_from_world->CameraCenter().x());
 }
 
 TEST(GlobalMapperTest, ReportsMissingUsableViewGraph) {

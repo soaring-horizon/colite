@@ -19,7 +19,7 @@
 namespace colite::controllers {
 
 inline constexpr const char* kSfmMappingImplementationVersion =
-    "incremental_mapper_v72_growth_cadence";
+    "sfm_mapper_v73_global_component_exif_priors";
 
 inline std::string SfmMappingImplementationKey() {
   return std::string(kSfmMappingImplementationVersion) + ":pose_solver=" +

@@ -165,7 +165,7 @@ TEST(GlobalPoseGraphTest, PositionsOnlyTheAnchorConnectedComponent) {
   EXPECT_EQ(summary.num_rejected_constraints, 1U);
 }
 
-TEST(GlobalPoseGraphTest, RejectsRankDeficientPositionSystem) {
+TEST(GlobalPoseGraphTest, RejectsZeroScaleRegularization) {
   const std::vector<RelativePoseConstraint> constraints{
       MakeConstraint(1, 2, Eigen::Quaterniond::Identity(), {-1, 0, 0})};
   const std::map<ImageId, Eigen::Quaterniond> rotations{
@@ -173,7 +173,8 @@ TEST(GlobalPoseGraphTest, RejectsRankDeficientPositionSystem) {
   GlobalPositioningOptions options;
   options.scale_regularization = 0.0;
   std::map<ImageId, Eigen::Vector3d> centers;
-  EXPECT_FALSE(EstimateGlobalCameraCenters(constraints, rotations, 1, options, &centers).success);
+  EXPECT_THROW(EstimateGlobalCameraCenters(constraints, rotations, 1, options, &centers),
+               std::invalid_argument);
   EXPECT_TRUE(centers.empty());
 }
 

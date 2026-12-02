@@ -1,6 +1,7 @@
 #include "colite/sfm/similarity_transform.h"
 
 #include <gtest/gtest.h>
+#include <limits>
 #include <stdexcept>
 #include "colite/core/geometry.h"
 
@@ -143,6 +144,46 @@ TEST(SimilarityTransformTest, RejectsPositionPriorOutlier) {
       AlignReconstructionToPositionPriors(0.1, &reconstruction);
 
   ASSERT_TRUE(summary.success);
+  EXPECT_EQ(summary.num_inliers, 4U);
+  EXPECT_NEAR(summary.scale, 2.0, 1e-8);
+  EXPECT_LT(summary.mean_error, 1e-8);
+}
+
+TEST(SimilarityTransformTest, SamplesPriorsAfterInvalidFullFit) {
+  Reconstruction reconstruction;
+  Camera camera;
+  camera.id = 1;
+  camera.model_id = CameraModelId::kSimplePinhole;
+  camera.width = 100;
+  camera.height = 100;
+  camera.params = {80.0, 50.0, 50.0};
+  reconstruction.AddCamera(camera);
+  const std::vector<Eigen::Vector3d> source = {
+      {1, 0, 0}, {0, 1, 0}, {-1, -1, 0}, {0, 0, 0},
+      {1, 0, 0}, {0, 1, 0}, {-1, -1, 0}};
+  const std::vector<Eigen::Vector3d> target = {
+      {2, 0, 0}, {0, 2, 0}, {-2, -2, 0}, {0, 0, 0},
+      {-2, 0, 42}, {0, -2, 42}, {2, 2, 42}};
+  // The two groups cancel the full fit's covariance.
+  EXPECT_FALSE(EstimateSimilarityTransform(source, target, true).valid);
+  for (std::size_t idx = 0; idx <= source.size(); ++idx) {
+    Image image;
+    image.id = static_cast<ImageId>(idx + 1);
+    image.camera_id = camera.id;
+    image.registered = true;
+    image.cam_from_world = Pose3{};
+    if (idx == source.size()) {
+      image.prior_position = Eigen::Vector3d(std::numeric_limits<double>::quiet_NaN(), 0, 0);
+    } else {
+      image.cam_from_world->t_cw = -source[idx];
+      image.prior_position = target[idx];
+    }
+    reconstruction.AddImage(std::move(image));
+  }
+
+  const auto summary = AlignReconstructionToPositionPriors(0.01, &reconstruction);
+  ASSERT_TRUE(summary.success);
+  EXPECT_EQ(summary.num_priors, source.size());
   EXPECT_EQ(summary.num_inliers, 4U);
   EXPECT_NEAR(summary.scale, 2.0, 1e-8);
   EXPECT_LT(summary.mean_error, 1e-8);

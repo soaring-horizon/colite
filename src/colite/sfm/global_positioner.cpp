@@ -85,7 +85,7 @@ PositionSolveResult SolvePositions(
   Eigen::VectorXd rhs = Eigen::VectorXd::Zero(rows);
   int row = 0;
   int prior_row = 3 * num_active;
-  const double prior_weight = std::sqrt(std::max(0.0, scale_regularization));
+  const double prior_weight = std::sqrt(scale_regularization);
   for (std::size_t edge_idx = 0; edge_idx < constraints.size(); ++edge_idx) {
     if (!active[edge_idx]) {
       continue;
@@ -159,8 +159,10 @@ GlobalPositioningSummary EstimateGlobalCameraCenters(
   camera_centers->clear();
   GlobalPositioningSummary summary;
   if (!std::isfinite(options.scale_regularization) ||
-      options.scale_regularization < 0.0 ||
-      !std::isfinite(options.max_direction_residual) ||
+      options.scale_regularization <= 0.0) {
+    throw std::invalid_argument("Global positioning scale_regularization must be finite and positive");
+  }
+  if (!std::isfinite(options.max_direction_residual) ||
       options.max_direction_residual < 0.0) {
     throw std::invalid_argument("Invalid global positioning options");
   }

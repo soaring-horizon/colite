@@ -11,6 +11,7 @@
 namespace colite {
 
 struct GlobalPositioningOptions {
+  // Positive prior on edge scales to remove the scale ambiguity.
   double scale_regularization = 1e-3;
   double max_direction_residual = 0.25;
   bool filter_outliers = true;
