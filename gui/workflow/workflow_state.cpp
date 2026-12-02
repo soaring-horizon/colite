@@ -52,6 +52,11 @@ QString inputStamp(const Project& project, int stage) {
   const auto effective = effectiveParameters(project.parameters);
   for (auto it = effective.begin(); it != effective.end(); ++it)
     if (parameterStage(it.key()) <= stage) params[it.key()] = it.value();
+  // Keep the receipt of an older project when the dense backend is unchanged.
+  if (params.contains("mvs_device") &&
+      (params["mvs_device"] == "inherit" || params["mvs_device"] == params["device"])) {
+    params.remove("mvs_device");
+  }
   QCryptographicHash hash(QCryptographicHash::Sha256);
   hash.addData(QJsonDocument(params).toJson(QJsonDocument::Compact));
   // Model/mask replacements at the same path must invalidate their consumers.

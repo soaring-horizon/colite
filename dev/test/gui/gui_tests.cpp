@@ -199,6 +199,32 @@ class GuiContracts : public QObject {
     project.parameters["sparse_model"] = 1;
     QVERIFY(stamp != stageInputStamp(project, 4));
   }
+  void denseDeviceChangesOnlyDenseAndDownstreamInputs() {
+    QTemporaryDir dir;
+    Project project;
+    project.imageRoot = dir.filePath("photos");
+    QVERIFY(QDir().mkpath(project.imageRoot));
+    project.assignOutputs(dir.filePath("work"));
+    project.parameters["device"] = "cuda";
+    const auto backend = [&] {
+      const auto args = buildTaskPlan(project, 4, false).at(1).arguments;
+      return args.value(args.indexOf("--Colite.patch_match_backend") + 1);
+    };
+    const auto first = stageInputStamp(project, 1);
+    const auto second = stageInputStamp(project, 2);
+    const auto third = stageInputStamp(project, 3);
+    const auto fourth = stageInputStamp(project, 4);
+    QCOMPARE(backend(), QString("cuda"));
+    project.parameters["mvs_device"] = "cuda";
+    QCOMPARE(stageInputStamp(project, 4), fourth);
+
+    project.parameters["mvs_device"] = "cpu";
+    QCOMPARE(backend(), QString("cpu"));
+    QCOMPARE(stageInputStamp(project, 1), first);
+    QCOMPARE(stageInputStamp(project, 2), second);
+    QCOMPARE(stageInputStamp(project, 3), third);
+    QVERIFY(stageInputStamp(project, 4) != fourth);
+  }
   void exportKeepsTextureAndDoesNotOverwrite() {
     QTemporaryDir dir;
     const auto mesh = dir.filePath("source.ply");

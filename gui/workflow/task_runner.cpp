@@ -322,10 +322,14 @@ void TaskRunner::advance() {
               if (lower.contains("no space left") || lower.contains("disk full") || lower.contains("磁盘空间不足"))
                 advice = tr("工作磁盘空间不足。释放空间后从当前步骤重试，已有结果会重新校验。");
               else if (lower.contains("out of memory") || lower.contains("bad_alloc") || lower.contains("cudaerrormemoryallocation"))
-                advice = tr("计算内存不足。降低图像分辨率或并发线程数后重试；显存不足时可改用 CPU。");
+                advice = steps_[index_].stage == 4
+                    ? tr("稠密计算内存不足。请降低深度图尺寸，或将稠密计算设备设为 CPU 后重试。")
+                    : tr("计算内存不足。降低图像分辨率或并发线程数后重试；显存不足时可改用 CPU。");
               else if (lower.contains("cuda") && (lower.contains("not available") || lower.contains("unavailable") ||
                        lower.contains("insufficient") || lower.contains("no cuda-capable")))
-                advice = tr("CUDA 计算不可用。请在任务参数中选择 CPU，或检查与发行包匹配的显卡及驱动。");
+                advice = steps_[index_].stage == 4
+                    ? tr("CUDA 稠密计算不可用。请将稠密计算设备设为 CPU，或检查显卡和驱动。")
+                    : tr("CUDA 计算不可用。请在任务参数中选择 CPU，或检查与发行包匹配的显卡及驱动。");
               else if (lower.contains("permission denied") || lower.contains("access is denied") || lower.contains("failed to write"))
                 advice = tr("无法写入计算结果。请检查工作目录权限和磁盘可用空间，再从当前步骤重试。");
               fail(advice + tr("\n\n后端退出码：%1\n日志：%2\n\n最近输出：\n%3")

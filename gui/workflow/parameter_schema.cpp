@@ -54,7 +54,7 @@ const QVector<ParameterSpec>& parameterSpecs() {
     };
     choice(0,"camera_model","相机模型","SIMPLE_RADIAL",{"SIMPLE_RADIAL","PINHOLE","SIMPLE_PINHOLE","RADIAL","OPENCV"},{});
     choice(0,"camera_strategy","相机分组","Auto",{"Auto","Single","Per-folder","Per-image"},{"自动","共用相机","按文件夹","每张照片独立"});
-    choice(0,"device","计算设备","auto",{"auto","cpu","cuda"},{"自动","CPU","CUDA"});
+    choice(0,"device","特征与匹配设备","auto",{"auto","cpu","cuda"},{"自动","CPU","CUDA"});
     add(0,"ImageReader.camera_params","相机内参（逗号分隔）","",K::Text,true);
     add(0,"ImageReader.default_focal_length_factor","缺少 EXIF 时的焦距系数","1.2",K::Number,true,"",0.001,100);
     add(0,"ImageReader.mask_path","逐图遮罩目录","",K::Directory,true);
@@ -123,6 +123,8 @@ const QVector<ParameterSpec>& parameterSpecs() {
     add(3,"Mapper.tri_min_angle","三角化最小角度（°）","1.5",K::Number,true,"",0,180);
     add(3,"Mapper.ba_global_max_num_iterations","全局 BA 最大迭代次数","50",K::Integer,true,"",1,100000);
     add(3,"Mapper.num_threads","线程数（-1 自动）","-1",K::Integer,true,"",-1,4096);
+    choice(4,"mvs_device","稠密计算设备","inherit",
+           {"inherit","auto","cpu","cuda"},{"跟随特征与匹配","自动","CPU","CUDA"});
     add(4,"PatchMatchStereo.max_image_size","深度图尺寸","50%",K::Integer,false,"",-1,100000);
     add(4,"PatchMatchStereo.geom_consistency","几何一致性","1",K::Boolean);
     add(4,"PatchMatchStereo.num_iterations","深度估计迭代次数","5",K::Integer,false,"",1,1000);

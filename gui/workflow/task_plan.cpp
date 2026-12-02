@@ -168,6 +168,9 @@ QVector<TaskStep> cliSteps(const Project& project, const Workflow& workflow) {
                                    ? QStringList{"--resume"}
                                    : QStringList{};
     if (stage == 4) {
+      const auto mvsDevice = p.parameters["mvs_device"].toString();
+      const auto backend = mvsDevice == "inherit"
+          ? p.parameters["device"].toString("auto") : mvsDevice;
       auto stereoParams = params("PatchMatchStereo.");
       const int size = stereoParams.indexOf("--PatchMatchStereo.max_image_size");
       if (size >= 0 && stereoParams[size + 1] == "50%") {
@@ -188,8 +191,7 @@ QVector<TaskStep> cliSteps(const Project& project, const Workflow& workflow) {
       add(tr("PatchMatch Stereo"),
           QStringList{"patch_match_stereo", "--workspace_path", p.dense} +
               stereoParams +
-              QStringList{"--Colite.patch_match_backend",
-                          p.parameters["device"].toString("auto")} +
+               QStringList{"--Colite.patch_match_backend", backend} +
               resume,
           [p] {
             ensureFile(QDir(p.dense).filePath(".colite/photometric_cache.txt"));
