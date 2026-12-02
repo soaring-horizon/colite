@@ -216,6 +216,16 @@ TEST(SiftExtractorTest, OrientationLimitAndOctaveControlsReachEveryBackend) {
   }
 }
 
+TEST(SiftExtractorTest, VlSiftRejectsUnsupportedDepthAndOctaveLayers) {
+  SiftExtractionOptions options;
+  options.backend = SiftBackend::kVlSift;
+  EXPECT_THROW(ExtractSiftFeatures(cv::Mat::zeros(16, 16, CV_16U), options),
+               std::invalid_argument);
+  options.num_octave_layers = 33;
+  EXPECT_THROW(ExtractSiftFeatures(cv::Mat::zeros(16, 16, CV_8U), options),
+               std::invalid_argument);
+}
+
 TEST(SiftExtractorTest, ParsesBackendNames) {
   EXPECT_EQ(SiftBackendFromName("auto"), SiftBackend::kAuto);
   EXPECT_EQ(SiftBackendFromName("vlsift"), SiftBackend::kVlSift);

@@ -9,6 +9,9 @@
 
 #define COLITE_VLFEAT_IMPLEMENTATION 1
 #include "sift_vlfeat.h"
+#include <array>
+#include <limits.h>
+#include <stdint.h>
 #if defined(COLITE_VLFEAT_ENABLE_PARALLEL) && defined(__cplusplus)
 #include "colite/core/parallel.h"
 #include <vector>
@@ -288,7 +291,7 @@ static void smooth_horizontal_rowmajor_avx2(float *COLITE_RESTRICT dst,
 static int ensure_band_temp_capacity(VlSiftFilt *f, size_t required)
 {
     if (required <= (size_t)f->band_temp_capacity) return 1;
-    if (required > (size_t)0x7fffffff) return 0;
+    if (required > INT_MAX || required > SIZE_MAX / sizeof(float)) return 0;
     {
         float *expanded = (float *)realloc(f->band_temp, required * sizeof(float));
         if (!expanded) return 0;
@@ -377,23 +380,27 @@ static int vl_sift_smooth_rowmajor_avx2(VlSiftFilt *f,
 /* ===== Fast exp(-x) table ===== */
 #define EXPN_SZ  256
 #define EXPN_MAX 25.0
-static double expn_tab[EXPN_SZ+1];
-
-static void fast_expn_init(void)
+static const std::array<double, EXPN_SZ + 1>& fast_expn_table()
 {
-    int k;
-    for (k = 0; k < EXPN_SZ + 1; ++k) {
-        expn_tab[k] = exp(-(double)k * (EXPN_MAX / EXPN_SZ));
-    }
+    static const auto table = [] {
+        std::array<double, EXPN_SZ + 1> values{};
+        for (int k = 0; k <= EXPN_SZ; ++k) {
+            values[k] = exp(-(double)k * (EXPN_MAX / EXPN_SZ));
+        }
+        return values;
+    }();
+    return table;
 }
 
 static inline double fast_expn(double x)
 {
     double a, b, r;
     int i;
-    if (x > EXPN_MAX) return 0.0;
+    if (!(x >= 0.0 && x <= EXPN_MAX)) return 0.0;
+    const auto& expn_tab = fast_expn_table();
     x *= EXPN_SZ / EXPN_MAX;
     i = vl_floor_d(x);
+    if (i >= EXPN_SZ) return expn_tab[EXPN_SZ];
     r = x - i;
     a = expn_tab[i];
     b = expn_tab[i + 1];
@@ -615,30 +622,26 @@ static void copy_and_downsample(float *dst, const float *src,
     }
 }
 
-static VlSiftKeypoint *append_keypoint(VlSiftFilt *f)
-{
-    if (f->nkeys >= f->keys_res) {
-        f->keys_res += 500;
-        if (f->keys) {
-            f->keys = (VlSiftKeypoint *)realloc(f->keys,
-                f->keys_res * sizeof(VlSiftKeypoint));
-        } else {
-            f->keys = (VlSiftKeypoint *)malloc(
-                f->keys_res * sizeof(VlSiftKeypoint));
-        }
-    }
-    return f->keys + (f->nkeys++);
-}
-
 static int ensure_key_capacity(VlSiftFilt *f, int capacity)
 {
     if (capacity <= f->keys_res) return 1;
+    if (static_cast<size_t>(capacity) > SIZE_MAX / sizeof(VlSiftKeypoint)) return 0;
     VlSiftKeypoint *keys = (VlSiftKeypoint *)realloc(
         f->keys, (size_t)capacity * sizeof(VlSiftKeypoint));
     if (!keys) return 0;
     f->keys = keys;
     f->keys_res = capacity;
     return 1;
+}
+
+static VlSiftKeypoint *append_keypoint(VlSiftFilt *f)
+{
+    if (f->nkeys == f->keys_res &&
+        (f->keys_res > INT_MAX - 500 ||
+         !ensure_key_capacity(f, f->keys_res + 500))) {
+        return nullptr;
+    }
+    return f->keys + (f->nkeys++);
 }
 
 #if defined(COLITE_VLFEAT_ENABLE_AVX2)
@@ -907,16 +910,33 @@ static int refine_candidate_keypoint(const VlSiftFilt *f,
 
 VlSiftFilt *vl_sift_new(int width, int height, int noctaves, int nlevels, int o_min)
 {
-    VlSiftFilt *f = (VlSiftFilt *)malloc(sizeof(VlSiftFilt));
-    int w = VL_SHIFT_LEFT(width,  -o_min);
-    int h = VL_SHIFT_LEFT(height, -o_min);
-    int nel = w * h;
-    int grad_layers = VL_MAX(nlevels, 1);
+    if (width <= 0 || height <= 0 || nlevels <= 0 ||
+        nlevels > COLITE_VL_SIFT_MAX_LAYERS || o_min < -30 || o_min > 30) {
+        return nullptr;
+    }
+    const auto first_width = VL_SHIFT_LEFT(static_cast<uint64_t>(width), -o_min);
+    const auto first_height = VL_SHIFT_LEFT(static_cast<uint64_t>(height), -o_min);
+    const int planes = VL_MAX(nlevels + 3, 2 * nlevels);
+    // The scan and gradient routines still use signed int strides.
+    const uint64_t max_pixels = VL_MIN(static_cast<uint64_t>(INT_MAX) / planes,
+                                       SIZE_MAX / sizeof(float) / planes);
+    if (!first_width || !first_height ||
+        first_width > max_pixels / first_height) {
+        return nullptr;
+    }
+    const size_t nel = static_cast<size_t>(first_width * first_height);
 
     if (noctaves < 0) {
         noctaves = VL_MAX((int)floor(log2(VL_MIN(width, height))) - o_min - 3, 1);
     }
+    int available_octaves = 1;
+    for (uint64_t size = VL_MIN(first_width, first_height); size >= 2; size >>= 1) {
+        ++available_octaves;
+    }
+    noctaves = VL_MIN(noctaves, available_octaves);
 
+    VlSiftFilt *f = (VlSiftFilt *)calloc(1, sizeof(VlSiftFilt));
+    if (!f) return nullptr;
     f->width   = width;
     f->height  = height;
     f->O       = noctaves;
@@ -932,7 +952,11 @@ VlSiftFilt *vl_sift_new(int width, int height, int noctaves, int nlevels, int o_
     f->band_temp_capacity = 0;
     f->octave  = (float *)malloc(sizeof(float) * nel * (f->s_max - f->s_min + 1));
     f->dog     = (float *)malloc(sizeof(float) * nel * (f->s_max - f->s_min));
-    f->grad    = (float *)malloc(sizeof(float) * nel * 2 * grad_layers);
+    f->grad    = (float *)malloc(sizeof(float) * nel * 2 * nlevels);
+    if (!f->temp || !f->octave || !f->dog || !f->grad) {
+        vl_sift_delete(f);
+        return nullptr;
+    }
 
     f->sigman  = 0.5;
     f->sigmak  = pow(2.0, 1.0 / nlevels);
@@ -958,8 +982,6 @@ VlSiftFilt *vl_sift_new(int width, int height, int noctaves, int nlevels, int o_
 
     f->grad_o  = o_min - 1;
     f->grad_valid_mask = 0;
-
-    fast_expn_init();
 
     return f;
 }
@@ -1014,7 +1036,7 @@ static inline float *get_octave(const VlSiftFilt *f, int s)
 {
     int w = f->octave_width;
     int h = f->octave_height;
-    return f->octave + w * h * (s - f->s_min);
+    return f->octave + static_cast<size_t>(w) * h * (s - f->s_min);
 }
 
 int vl_sift_process_first_octave(VlSiftFilt *f, const float *im)
@@ -1072,6 +1094,7 @@ int vl_sift_process_first_octave(VlSiftFilt *f, const float *im)
 
         ksize = VL_MAX((int)ceil(4.0 * sd), 1);
         kernel = (float *)malloc(sizeof(float) * (2 * ksize + 1));
+        if (!kernel) return VL_ERR_ALLOC;
         {
             float acc = 0;
             for (j = 0; j < 2 * ksize + 1; ++j) {
@@ -1098,6 +1121,7 @@ int vl_sift_process_first_octave(VlSiftFilt *f, const float *im)
         int j;
 
         kernel = (float *)malloc(sizeof(float) * (2 * ksize + 1));
+        if (!kernel) return VL_ERR_ALLOC;
         {
             float acc = 0;
             for (j = 0; j < 2 * ksize + 1; ++j) {
@@ -1168,6 +1192,7 @@ int vl_sift_process_next_octave(VlSiftFilt *f)
         int j;
 
         kernel = (float *)malloc(sizeof(float) * (2 * ksize + 1));
+        if (!kernel) return VL_ERR_ALLOC;
         {
             float acc = 0;
             for (j = 0; j < 2 * ksize + 1; ++j) {
@@ -1193,6 +1218,7 @@ int vl_sift_process_next_octave(VlSiftFilt *f)
         int j;
 
         kernel = (float *)malloc(sizeof(float) * (2 * ksize + 1));
+        if (!kernel) return VL_ERR_ALLOC;
         {
             float acc = 0;
             for (j = 0; j < 2 * ksize + 1; ++j) {
@@ -1220,7 +1246,7 @@ int vl_sift_process_next_octave(VlSiftFilt *f)
     return VL_ERR_OK;
 }
 
-void vl_sift_detect(VlSiftFilt *f)
+int vl_sift_detect(VlSiftFilt *f)
 {
     float *dog   = f->dog;
     int    s_min = f->s_min;
@@ -1241,9 +1267,10 @@ void vl_sift_detect(VlSiftFilt *f)
     VlSiftKeypoint *k;
 
     f->nkeys = 0;
+    if (w < 3 || h < 3) return VL_ERR_OK;
     if (f->keys_res == 0) {
         int expected = VL_MAX(4096, VL_MIN(w * h / 64, 262144));
-        ensure_key_capacity(f, expected);
+        if (!ensure_key_capacity(f, expected)) return VL_ERR_ALLOC;
     }
 
     /* Find local maxima of DoG */
@@ -1282,7 +1309,7 @@ void vl_sift_detect(VlSiftFilt *f)
                 if (total > (size_t)0x7fffffff ||
                     !ensure_key_capacity(f, (int)total)) {
                     f->nkeys = 0;
-                    return;
+                    return VL_ERR_ALLOC;
                 }
                 for (task = 0; task < task_count; ++task) {
                     const std::vector<VlSiftKeypoint> &row = row_candidates[(size_t)task];
@@ -1308,6 +1335,7 @@ void vl_sift_detect(VlSiftFilt *f)
                 for (bit = 0; bit < 8; ++bit) {
                     if (mask & (1 << bit)) {
                         k = append_keypoint(f);
+                        if (!k) return VL_ERR_ALLOC;
                         k->ix = x + bit;
                         k->iy = y;
                         k->is = s;
@@ -1355,6 +1383,7 @@ void vl_sift_detect(VlSiftFilt *f)
                 if (CHECK_NEIGHBORS(>,+) ||
                     CHECK_NEIGHBORS(<,-)) {
                     k = append_keypoint(f);
+                    if (!k) return VL_ERR_ALLOC;
                     k->ix = x;
                     k->iy = y;
                     k->is = s;
@@ -1402,7 +1431,7 @@ void vl_sift_detect(VlSiftFilt *f)
                 free(accepted);
                 free(refined);
                 f->nkeys = refined_count;
-                return;
+                return VL_ERR_OK;
             }
             free(accepted);
             free(refined);
@@ -1420,6 +1449,7 @@ void vl_sift_detect(VlSiftFilt *f)
         }
         f->nkeys = (int)(k - f->keys);
     }
+    return VL_ERR_OK;
 }
 
 /* ===== Gradient update ===== */

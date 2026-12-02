@@ -84,7 +84,7 @@ int vl_sift_process_first_octave(VlSiftFilt *f, const float *im);
 int vl_sift_process_next_octave(VlSiftFilt *f);
 
 /* Detect keypoints in the current octave */
-void vl_sift_detect(VlSiftFilt *f);
+int vl_sift_detect(VlSiftFilt *f);
 
 /* Compute orientation(s) for a keypoint. Returns number of orientations (up to 4). */
 int vl_sift_calc_keypoint_orientations(VlSiftFilt *f, double angles[4],
@@ -150,7 +150,9 @@ void colite_vl_sift_set_window_size(VlSiftFilt *f, double value);
 
 /* Error codes */
 #define VL_ERR_OK   0
+#define VL_ERR_ALLOC 2
 #define VL_ERR_EOF  5
+#define COLITE_VL_SIFT_MAX_LAYERS 32
 
 #ifdef __cplusplus
 }

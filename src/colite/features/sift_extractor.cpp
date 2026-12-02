@@ -5,6 +5,8 @@
 #include <array>
 #include <cctype>
 #include <cmath>
+#include <memory>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -65,7 +67,7 @@ std::vector<float> GrayToFloatVector(const cv::Mat& gray,
   gray.convertTo(gray_float, CV_32F, scale);
 
   std::vector<float> result;
-  result.reserve(static_cast<std::size_t>(gray_float.rows * gray_float.cols));
+  result.reserve(gray_float.total());
   for (int y = 0; y < gray_float.rows; ++y) {
     const float* row = gray_float.ptr<float>(y);
     result.insert(result.end(), row, row + gray_float.cols);
@@ -138,21 +140,33 @@ FeatureSet ExtractCvSiftFeatures(const cv::Mat& gray,
 
 FeatureSet ExtractVlSiftFeatures(const cv::Mat& gray,
                                  const SiftExtractionOptions& options) {
-  const std::vector<float> image = GrayToFloatVector(gray, 1.0 / 255.0);
-  const int first_octave = options.upsample_first_octave ? -1 : 0;
-  VlSiftFilt* filter =
-      vl_sift_new(gray.cols, gray.rows, options.num_octaves,
-                  options.num_octave_layers, first_octave);
-  if (filter == nullptr) {
-    throw std::runtime_error("Failed to create VL SIFT filter.");
+  if (gray.depth() != CV_8U) {
+    throw std::invalid_argument("VL SIFT requires an 8-bit image.");
   }
+  if (options.num_octave_layers > COLITE_VL_SIFT_MAX_LAYERS) {
+    throw std::invalid_argument("VL SIFT supports at most 32 octave layers.");
+  }
+  const int first_octave = options.upsample_first_octave ? -1 : 0;
+  const std::unique_ptr<VlSiftFilt, decltype(&vl_sift_delete)> filter_owner(
+      vl_sift_new(gray.cols, gray.rows, options.num_octaves,
+                  options.num_octave_layers, first_octave),
+      vl_sift_delete);
+  VlSiftFilt* const filter = filter_owner.get();
+  if (filter == nullptr) {
+    throw std::runtime_error(
+        "Failed to allocate the VL SIFT pyramid. Reduce the image size or "
+        "number of octave layers.");
+  }
+  const std::vector<float> image = GrayToFloatVector(gray, 1.0 / 255.0);
   vl_sift_set_peak_thresh(filter, options.peak_threshold);
   vl_sift_set_edge_thresh(filter, options.edge_threshold);
 
   std::vector<VlSiftLevelFeatures> levels;
   int err = vl_sift_process_first_octave(filter, image.data());
   while (err == VL_ERR_OK) {
-    vl_sift_detect(filter);
+    if (vl_sift_detect(filter) != VL_ERR_OK) {
+      throw std::bad_alloc();
+    }
     const VlSiftKeypoint* keypoints = vl_sift_get_keypoints(filter);
     const int num_keypoints = vl_sift_get_nkeypoints(filter);
     vl_sift_update_gradient_for_detected_keypoints(filter);
@@ -237,7 +251,7 @@ FeatureSet ExtractVlSiftFeatures(const cv::Mat& gray,
     err = vl_sift_process_next_octave(filter);
   }
 
-  vl_sift_delete(filter);
+  if (err != VL_ERR_EOF) throw std::bad_alloc();
 
   std::size_t first_level_to_keep = 0;
   if (options.max_num_features > 0) {
