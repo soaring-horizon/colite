@@ -63,6 +63,9 @@ $dumpbin = & $vswhere -latest -products '*' -find 'VC/Tools/MSVC/**/bin/Hostx64/
 if (!$dumpbin) { throw 'Visual Studio dumpbin is required to verify runtime closure' }
 $search = @($bin, (Join-Path $QtRoot 'bin'), (Join-Path $DependencyRoot "$Triplet/bin"))
 if ($CudaRoot) { $search += @((Join-Path $CudaRoot 'bin/x64'), (Join-Path $CudaRoot 'bin')) }
+$redistDirectories = @(& $vswhere -products '*' -find 'VC/Redist/MSVC/**/x64/Microsoft.VC*/*.dll' |
+  Where-Object { $_ -notmatch '[\\/]onecore[\\/]' } |
+  ForEach-Object { Split-Path -Parent $_ } | Select-Object -Unique)
 $queue = [Collections.Generic.Queue[string]]::new()
 Get-ChildItem -LiteralPath $bin -Recurse -File | Where-Object { $_.Extension -in @('.exe', '.dll') } | ForEach-Object {$queue.Enqueue($_.FullName)}
 $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
@@ -74,9 +77,12 @@ while ($queue.Count) {
   foreach ($line in $imports) {
     if ($line -notmatch '^\s+([^\s]+\.dll)\s*$') { continue }
     $name = $Matches[1]
-    if ($name -match '^(api|ext)-ms-win-' -or (Test-Path -LiteralPath (Join-Path $env:WINDIR "System32/$name"))) { continue }
+    if ($name -match '^(api|ext)-ms-win-') { continue }
+    $isVcRuntime = $name -match '^(vcomp|vcruntime|msvcp|msvcr|concrt)\d'
+    if (!$isVcRuntime -and (Test-Path -LiteralPath (Join-Path $env:WINDIR "System32/$name"))) { continue }
     $runtime = $null
-    foreach ($folder in $search) {
+    $folders = if ($isVcRuntime) { @($bin) + $redistDirectories } else { $search }
+    foreach ($folder in $folders) {
       $candidate = Join-Path $folder $name
       if (Test-Path -LiteralPath $candidate) { $runtime = $candidate; break }
     }
