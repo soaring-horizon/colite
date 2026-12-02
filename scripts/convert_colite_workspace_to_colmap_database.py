@@ -12,9 +12,10 @@ import tempfile
 import numpy as np
 from colite_workspace_features import read_feature, colmap_keypoints, colmap_descriptors
 from colite_workspace_geometry import read_geometries
-from convert_colmap_database_to_colite_workspace import CAMERA_MODELS, MAX_IMAGE_ID, POSE_PRIOR_COLUMNS, read_pose_priors
+from convert_colmap_database_to_colite_workspace import (
+    CAMERA_MODELS, MAX_IMAGE_ID, PARAM_COUNTS, POSE_PRIOR_COLUMNS, read_pose_priors,
+)
 
-PARAM_COUNTS = (3, 4, 4, 5, 8, 8, 12, 5, 4, 5, 12, 16)
 MODEL_IDS = {name: value for value, name in CAMERA_MODELS.items()}
 
 

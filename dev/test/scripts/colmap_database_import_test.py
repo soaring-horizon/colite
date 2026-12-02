@@ -99,11 +99,62 @@ class ColmapDatabaseImportTest(unittest.TestCase):
                                   raw[:-1] if malformed else raw))
         return source, descriptors
 
-    def run_import(self, database, workspace):
+    def run_import(self, database, workspace, *options):
         args = [sys.executable, str(ROOT / "scripts/convert_colmap_database_to_colite_workspace.py"),
                 "--database_path", str(database), "--image_path", str(database.parent / "images"),
-                "--output_path", str(workspace)]
+                "--output_path", str(workspace), *map(str, options)]
         return subprocess.run(args, capture_output=True, text=True)
+
+    def test_partial_pose_model_keeps_database_geometry_and_unicode_image_names(self):
+        for has_pose in (False, True):
+            with self.subTest(has_pose=has_pose), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                self.fixture(root / "source.db")
+                model = root / "sparse"
+                model.mkdir()
+                (model / "cameras.txt").write_text("3 SIMPLE_PINHOLE 640 480 500 320 240\n")
+                (model / "images.txt").write_text("7 1 0 0 0 0 0 0 3 7.jpg\n\n")
+                (model / "points3D.txt").write_text("")
+                relative = "photos/\u6d4b\u8bd5/7.jpg"
+                name = relative.replace("/", "\\") if has_pose else relative
+                matrix = np.eye(3, dtype="<f8")
+                with closing(sqlite3.connect(root / "source.db")) as db, db:
+                    db.execute("UPDATE images SET name=? WHERE image_id=7", (name,))
+                    db.execute("ALTER TABLE two_view_geometries ADD COLUMN E")
+                    db.execute(
+                        "INSERT INTO two_view_geometries VALUES(?,1,2,?,2,?,?,?)",
+                        (7 * importer.MAX_IMAGE_ID + 23, struct.pack("<II", 1, 3),
+                         struct.pack("<dddd", 1, 0, 0, 0) if has_pose else None,
+                         struct.pack("<ddd", 1, 0, 0) if has_pose else None,
+                         matrix.tobytes()),
+                    )
+                workspace = root / "workspace"
+                result = self.run_import(root / "source.db", workspace, "--pose_model", model)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                image_row = (workspace / "images.tsv").read_text(encoding="utf-8").splitlines()[1]
+                fields = image_row.split("\t")
+                self.assertEqual(fields[:3], ["7", "3", name])
+                self.assertEqual(Path(fields[3]), root.resolve() / "images" / relative)
+                record, = read_geometries(workspace / "matches/verified_matches.tsv")
+                np.testing.assert_array_equal(record["matches"], [[1, 3]])
+                np.testing.assert_array_equal(record["E"], matrix)
+                self.assertEqual(record["angle"], -1.0)
+                if has_pose:
+                    np.testing.assert_array_equal(record["pose"], [1, 0, 0, 0, 1, 0, 0])
+                else:
+                    self.assertIsNone(record["pose"])
+
+    def test_rejects_invalid_camera_parameters_without_partial_workspace(self):
+        for params in (struct.pack("<dd", 500, 320), struct.pack("<ddd", float("nan"), 320, 240)):
+            with self.subTest(params=params), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                self.fixture(root / "source.db")
+                with closing(sqlite3.connect(root / "source.db")) as db, db:
+                    db.execute("UPDATE cameras SET params=?", (params,))
+                result = self.run_import(root / "source.db", root / "workspace")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertRegex(result.stderr, "camera (parameter blob|parameters) for camera 3")
+                self.assertFalse((root / "workspace").exists())
 
     def test_default_import_rejects_missing_descriptors_without_partial_workspace(self):
         with tempfile.TemporaryDirectory() as tmp:
