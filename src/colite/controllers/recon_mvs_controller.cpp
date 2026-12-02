@@ -43,6 +43,7 @@
 #include "colite/core/point2d.h"
 #include "colite/core/point3d.h"
 #include "colite/core/reconstruction.h"
+#include "colite/io/image_reader.h"
 #include "colite/io/sfm_workspace.h"
 #include "colite/mvs/dense_cloud.h"
 #include "colite/mvs/dense_map.h"
@@ -279,7 +280,7 @@ std::size_t UndistortWorkspaceImages(
     const auto process_image = [&](std::size_t index) {
       auto& job = jobs[index];
       auto started = ControllerClock::now();
-      cv::Mat image = cv::imread(job.source.string(), cv::IMREAD_COLOR);
+      cv::Mat image = ReadImageWithExifOrientation(job.source, cv::IMREAD_COLOR);
       if (image.empty()) {
         throw std::runtime_error("Failed to read image for undistortion: " +
                                  job.source.string());

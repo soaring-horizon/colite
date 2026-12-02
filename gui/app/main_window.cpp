@@ -1,6 +1,5 @@
 #include "main_window.h"
 
-#include <QImageReader>
 #include <QJsonDocument>
 #include <QSaveFile>
 #include <QtConcurrent>
@@ -1222,10 +1221,7 @@ void MainWindow::loadVisibleThumbnails() {
     QMap<int, QImage> result;
     for (auto it = requested.begin(); it != requested.end(); ++it) {
       if (cancelled->load()) break;
-      QImageReader reader(it.value());
-      const auto size = reader.size();
-      if (size.isValid()) reader.setScaledSize(size.scaled(300, 200, Qt::KeepAspectRatio));
-      result[it.key()] = reader.read().scaled(300, 200, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+      result[it.key()] = readPhoto(it.value(), QSize(300, 200));
     }
     return result;
   }));
@@ -1677,7 +1673,7 @@ void colite::gui::MainWindow::refreshInspector() {
     c.title = image.name;
     c.subtitle = tr("图像");
     c.path = image.path;
-    const auto size = QImageReader(image.path).size();
+    const auto size = photoSize(image.path);
     row(tr("Image ID"), QString::number(image.id));
     row(tr("相机组"),
         image.camera ? QString("Camera %1").arg(image.camera) : tr("尚未分组"));

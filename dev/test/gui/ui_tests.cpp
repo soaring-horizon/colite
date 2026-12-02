@@ -553,6 +553,49 @@ class InspectionTests : public QObject {
     QTRY_COMPARE(canvas->data.nameA, QString("a.jpg"));
     QCOMPARE(canvas->data.sourceA, QSize(200, 100));
   }
+  void exifPhotoPreviewUsesOrientedCoordinates() {
+    QTemporaryDir dir;
+    QImage original(320, 160, QImage::Format_RGB32);
+    for (int y = 0; y < original.height(); ++y)
+      for (int x = 0; x < original.width(); ++x)
+        original.setPixelColor(x, y, x < 160 ? Qt::red : Qt::blue);
+
+    const auto path = dir.filePath("photo.jpg");
+    QVERIFY(original.save(path, "JPEG", 100));
+    QFile file(path);
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    const auto jpeg = file.readAll();
+    file.close();
+
+    Workspace workspace;
+    workspace.images = {{1, 0, "Rotated", path}, {2, 0, "Mirrored", dir.filePath("mirror.jpg")}};
+    for (const int orientation : {6, 2}) {
+      auto exif = QByteArray::fromHex("ffe1002245786966000049492a0008000000010012010300010000000000000000000000");
+      exif[28] = char(orientation);
+      const auto bytes = jpeg.left(2) + exif + jpeg.mid(2);
+      QFile output(workspace.images[orientation == 6 ? 0 : 1].path);
+      QVERIFY(output.open(QIODevice::WriteOnly | QIODevice::Truncate));
+      QCOMPARE(output.write(bytes), qint64(bytes.size()));
+    }
+
+    FeatureView view;
+    view.setWorkspace(workspace);
+    auto* canvas = static_cast<InspectionCanvas*>(view.findChild<QWidget*>("inspectionCanvas"));
+    QVERIFY(canvas);
+    QTRY_COMPARE(canvas->data.sourceA, QSize(160, 320));
+    QVERIFY(canvas->data.a.pixelColor(80, 40).red() > 200);
+    QVERIFY(canvas->data.a.pixelColor(80, 280).blue() > 200);
+    QCOMPARE(photoSize(path), QSize(160, 320));
+    const auto thumbnail = readPhoto(path, QSize(300, 200));
+    QCOMPARE(thumbnail.size(), QSize(100, 200));
+    QVERIFY(thumbnail.pixelColor(50, 25).red() > 200);
+
+    view.selectImage(1);
+    QTRY_COMPARE(canvas->data.nameA, QString("Mirrored"));
+    QCOMPARE(canvas->data.sourceA, QSize(320, 160));
+    QVERIFY(canvas->data.a.pixelColor(40, 80).blue() > 200);
+    QVERIFY(canvas->data.a.pixelColor(280, 80).red() > 200);
+  }
   void sceneCacheInvalidationAndLatestSelection() {
     QTemporaryDir dir;
     Project project;

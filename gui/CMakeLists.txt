@@ -26,6 +26,7 @@ add_library(colite_gui_core
   workflow/workflow_state.cpp
 )
 target_link_libraries(colite_gui_core PUBLIC Qt5::Core Qt5::Gui Qt5::Concurrent PNG::PNG)
+target_include_directories(colite_gui_core PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../include")
 target_include_directories(colite_gui_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} "${CMAKE_BINARY_DIR}/generated")
 set(colite_gui_ui_sources
   app/main_window.cpp

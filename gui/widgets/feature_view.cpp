@@ -466,28 +466,16 @@ void FeatureView::load() {
       if (stopped()) return result;
       const auto& a = workspace.images[first];
       result.nameA = a.name;
-      QImageReader reader(a.path);
-      reader.setAutoTransform(false);
-      result.sourceA = reader.size();
-      if (result.sourceA.width() > 4096 || result.sourceA.height() > 4096)
-        reader.setScaledSize(result.sourceA.scaled(4096, 4096, Qt::KeepAspectRatio));
-      result.a = reader.read();
-      if (result.a.isNull())
-        throw std::runtime_error(reader.errorString().toStdString());
-      if (!result.sourceA.isValid()) result.sourceA = result.a.size();
+      QString readError;
+      result.a = readPhoto(a.path, QSize(4096, 4096), &result.sourceA, &readError);
+      if (result.a.isNull()) throw std::runtime_error(readError.toStdString());
       if (stopped()) return InspectionData{};
       if (!photo) result.first = workspace.features(a.id, stopped);
       if (matching) {
         const auto& b = workspace.images[second];
         result.nameB = b.name;
-        QImageReader other(b.path);
-        result.sourceB = other.size();
-        if (result.sourceB.width() > 4096 || result.sourceB.height() > 4096)
-          other.setScaledSize(result.sourceB.scaled(4096, 4096, Qt::KeepAspectRatio));
-        result.b = other.read();
-        if (result.b.isNull())
-          throw std::runtime_error(other.errorString().toStdString());
-        if (!result.sourceB.isValid()) result.sourceB = result.b.size();
+        result.b = readPhoto(b.path, QSize(4096, 4096), &result.sourceB, &readError);
+        if (result.b.isNull()) throw std::runtime_error(readError.toStdString());
         if (stopped()) return InspectionData{};
         result.second = workspace.features(b.id, stopped);
         result.pair = workspace.pair(a.id, b.id, result.first.size(),

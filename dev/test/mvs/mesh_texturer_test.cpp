@@ -3,6 +3,7 @@
 #include <filesystem>
 #include <cstdlib>
 #include <fstream>
+#include <iterator>
 #include <limits>
 #include <string>
 
@@ -346,6 +347,23 @@ TEST(MeshTexturingTest, RoundTripsStandardPlyAndAtlas) {
       EXPECT_TRUE(loaded.face_uvs[i].isApprox(textured.face_uvs[i], 0));
     }
     EXPECT_EQ(cv::norm(loaded.texture_atlas, textured.texture_atlas, cv::NORM_INF), 0);
+    if (type == TexturedMeshOutputType::kText) {
+      const auto relative = std::filesystem::u8path(u8"assets/\u7eb9\u7406.png");
+      std::filesystem::create_directory(path / relative.parent_path());
+      std::filesystem::rename(path / "texture.png", path / relative);
+      std::ifstream input(path / "mesh.ply", std::ios::binary);
+      std::string ply((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+      input.close();
+      const auto texture = ply.find("texture.png");
+      ASSERT_NE(texture, std::string::npos);
+      ply.replace(texture, std::string("texture.png").size(), relative.generic_u8string());
+      {
+        std::ofstream output(path / "mesh.ply", std::ios::binary);
+        output << ply;
+      }
+      const auto nested = ReadTexturedTriangleMesh(path / "mesh.ply");
+      EXPECT_EQ(cv::norm(nested.texture_atlas, textured.texture_atlas, cv::NORM_INF), 0);
+    }
     const auto size = std::filesystem::file_size(path / "mesh.ply");
     std::filesystem::resize_file(path / "mesh.ply", size / 2);
     EXPECT_THROW(ReadTexturedTriangleMesh(path / "mesh.ply"), std::runtime_error);

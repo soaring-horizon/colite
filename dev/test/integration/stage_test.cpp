@@ -6,10 +6,13 @@
 
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <sstream>
 #include <string>
+#include <vector>
 
 #include <gtest/gtest.h>
+#include <opencv2/imgcodecs.hpp>
 
 namespace colite::exe {
 namespace {
@@ -198,6 +201,41 @@ TEST_F(StageContractTest, DoesNotCacheSuccessfulExitWithMissingOutputs) {
   StageOptions options;
   EXPECT_NE(RunStage(spec, options, [] { return 0; }, out, err), 0);
   EXPECT_NE(err.str().find("required outputs"), std::string::npos);
+}
+
+TEST_F(StageContractTest, ImageUndistorterPreservesOrientedJpegCoordinates) {
+  const auto model = root / "input";
+  const auto images = root / "photos";
+  const auto output = root / "dense";
+  Write(model / "cameras.txt", "1 PINHOLE 32 64 50 50 16 32\n");
+  Write(model / "images.txt", "1 1 0 0 0 0 0 0 1 photo.jpg\n\n");
+  Write(model / "points3D.txt", "");
+
+  cv::Mat photo(32, 64, CV_8UC3, cv::Scalar(0, 0, 255));
+  photo.colRange(32, 64).setTo(cv::Scalar(255, 0, 0));
+  std::vector<unsigned char> jpeg;
+  ASSERT_TRUE(cv::imencode(".jpg", photo, jpeg));
+  // EXIF orientation 6 rotates the red left half to the top.
+  const unsigned char exif[] = {
+      0xFF, 0xE1, 0, 34, 'E', 'x', 'i', 'f', 0, 0,
+      'I', 'I', 42, 0, 8, 0, 0, 0, 1, 0, 0x12, 1, 3, 0, 1, 0, 0, 0,
+      6, 0, 0, 0, 0, 0, 0, 0};
+  jpeg.insert(jpeg.begin() + 2, std::begin(exif), std::end(exif));
+  std::filesystem::create_directories(images);
+  {
+    std::ofstream file(images / "photo.jpg", std::ios::binary);
+    ASSERT_TRUE(file.write(reinterpret_cast<const char*>(jpeg.data()), jpeg.size()));
+  }
+
+  std::ostringstream out, err;
+  ASSERT_EQ(RunImageUndistorter({"image_undistorter", "--input_path", model.string(),
+      "--image_path", images.string(), "--output_path", output.string(),
+      "--num_threads", "1"}, out, err), 0) << out.str() << err.str();
+  const auto warped = cv::imread((output / "images/photo.jpg").string(),
+                                 cv::IMREAD_COLOR | cv::IMREAD_IGNORE_ORIENTATION);
+  ASSERT_EQ(warped.size(), cv::Size(32, 64));
+  EXPECT_GT(warped.at<cv::Vec3b>(8, 16)[2], 200);
+  EXPECT_GT(warped.at<cv::Vec3b>(56, 16)[0], 200);
 }
 
 TEST_F(StageContractTest, MvsDryRunValidatesUnknownAndInvalidArguments) {

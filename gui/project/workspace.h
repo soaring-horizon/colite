@@ -50,6 +50,11 @@ struct SceneData {
 };
 struct ArtifactSummary { quint64 points = 0, triangles = 0; QString texture; };
 QString fileRevision(const QString& path);
+// Returns an empty string for other header lines and rejects invalid texture references.
+QString plyTextureFromComment(const QString& ply, const QByteArray& headerLine);
+QSize photoSize(const QString& path);
+QImage readPhoto(const QString& path, const QSize& maxSize,
+                 QSize* sourceSize = nullptr, QString* error = nullptr);
 // Streams all geometry and validates texture contents without retaining display data.
 ArtifactSummary validateScene(const QString& path, const std::function<bool()>& cancelled = {});
 using SceneProgress = std::function<void(const QString&, int)>;

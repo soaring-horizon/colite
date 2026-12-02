@@ -35,6 +35,7 @@
 #include "colite/features/aliked_extractor.h"
 #include "colite/features/sift_extractor.h"
 #include "colite/io/camera_prior.h"
+#include "colite/io/image_reader.h"
 #include "colite/sfm/global_bundle_adjuster.h"
 #include "colite/sfm/global_mapper.h"
 #include "colite/sfm/hierarchical_mapper.h"
@@ -211,7 +212,7 @@ void ExtractPointColors(Reconstruction* reconstruction) {
             continue;
           }
           const cv::Mat pixels =
-              cv::imread(image.file_path, cv::IMREAD_COLOR);
+              ReadImageWithExifOrientation(image.file_path, cv::IMREAD_COLOR);
           if (pixels.empty()) {
             continue;
           }

@@ -230,8 +230,15 @@ class GuiContracts : public QObject {
     const auto mesh = dir.filePath("source.ply");
     QDir().mkpath(dir.filePath("assets"));
     QImage image(8, 8, QImage::Format_RGB32); image.fill(Qt::green);
-    QVERIFY(image.save(dir.filePath("assets/original.png")));
-    write(mesh, "ply\nformat ascii 1.0\ncomment TextureFile assets/original.png\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\nelement face 1\nproperty list uchar int vertex_indices\nend_header\n0 0 0\n1 0 0\n0 1 0\n3 0 1 2\n");
+    const auto name = QStringLiteral("assets/\u7eb9\u7406.png");
+    QVERIFY(image.save(dir.filePath(name)));
+    write(mesh, "ply\nformat ascii 1.0\ncomment TextureFile " + name.toUtf8() +
+                "\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\n"
+                "element face 1\nproperty list uchar int vertex_indices\n"
+                "end_header\n0 0 0\n1 0 0\n0 1 0\n3 0 1 2\n");
+    const auto preview = readScene(mesh);
+    QCOMPARE(preview.texture, QFileInfo(dir.filePath(name)).canonicalFilePath());
+    QCOMPARE(preview.texturePreview.pixelColor(0, 0), QColor(Qt::green));
     const auto target = dir.filePath("export");
     exportScene(mesh, target);
     const auto result = validateScene(QDir(target).filePath("model.ply"));
@@ -240,7 +247,7 @@ class GuiContracts : public QObject {
     QVERIFY_EXCEPTION_THROWN(exportScene(mesh, target), std::runtime_error);
     QVERIFY_EXCEPTION_THROWN(exportScene(mesh, dir.filePath("cancelled"), [] { return true; }), std::runtime_error);
     QVERIFY(!QFileInfo::exists(dir.filePath("cancelled")));
-    QFile texture(dir.filePath("assets/original.png"));
+    QFile texture(dir.filePath(name));
     QVERIFY(texture.remove());
     QVERIFY_EXCEPTION_THROWN(exportScene(mesh, dir.filePath("missing-texture")), std::runtime_error);
     QVERIFY(!QFileInfo::exists(dir.filePath("missing-texture")));

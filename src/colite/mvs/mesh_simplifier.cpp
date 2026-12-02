@@ -523,8 +523,15 @@ DenseTriangleMesh ReadDenseTriangleMeshPly(
       std::string label;
       stream >> label;
       if (label == "TextureFile" && texture_file) {
+        if (!texture_file->empty()) {
+          throw std::runtime_error("Duplicate PLY texture reference");
+        }
         std::getline(stream >> std::ws, *texture_file);
-        if (!texture_file->empty() && texture_file->back() == '\r') texture_file->pop_back();
+        const auto last = texture_file->find_last_not_of(" \t\r");
+        if (last == std::string::npos) {
+          throw std::runtime_error("Missing PLY texture name");
+        }
+        texture_file->resize(last + 1);
       }
     } else if (keyword == "format") {
       std::string format;
