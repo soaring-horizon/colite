@@ -355,8 +355,10 @@ ModelMergeSummary MergeReconstructions(
   }
   const std::vector<PointPair> pairs =
       CollectPointPairs(graph, *target, source);
+  const auto min_correspondences =
+      std::max<std::size_t>(3, options.min_num_correspondences);
   summary.num_correspondences = pairs.size();
-  if (pairs.size() < options.min_num_correspondences) {
+  if (pairs.size() < min_correspondences) {
     summary.message = "Too few verified 3D-3D correspondences";
     return summary;
   }
@@ -367,8 +369,7 @@ ModelMergeSummary MergeReconstructions(
   const SimilarityTransform transform = EstimateRobustSimilarity(
       pairs, options, *target, source, threshold, &inliers);
   summary.num_inliers = inliers.size();
-  if (!transform.valid ||
-      inliers.size() < options.min_num_correspondences) {
+  if (!transform.valid || inliers.size() < min_correspondences) {
     summary.message = "Robust Sim(3) alignment failed";
     return summary;
   }
@@ -404,6 +405,10 @@ ModelMergeSummary MergeReconstructions(
         TransformPose(*source_image.cam_from_world, transform);
     target->RegisterImage(image_id);
     ++summary.num_added_images;
+  }
+  if (summary.num_added_images == 0) {
+    summary.message = "No new registered images to merge";
+    return summary;
   }
 
   ObservationManager observation_manager(target);
@@ -445,9 +450,8 @@ ModelMergeSummary MergeReconstructions(
     }
   }
 
-  summary.success = summary.num_added_images > 0;
-  summary.message = summary.success ? "Reconstructions merged"
-                                    : "No new registered images to merge";
+  summary.success = true;
+  summary.message = "Reconstructions merged";
   return summary;
 }
 

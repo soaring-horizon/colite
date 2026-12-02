@@ -329,6 +329,15 @@ TEST(ReconstructionManagerTest, MergesModelsUsingVerifiedPointPairs) {
   }
 
   MatchGraph graph;
+  SetVerifiedGeometry(&graph, 1, 3, Geometry(Pose3{}, 2));
+  ModelMergeOptions insufficient_options;
+  insufficient_options.min_num_correspondences = 2;
+  const ModelMergeSummary insufficient =
+      MergeReconstructions(graph, insufficient_options, source, &target);
+  EXPECT_FALSE(insufficient.success);
+  EXPECT_EQ(insufficient.num_correspondences, 2U);
+  EXPECT_EQ(target.RegisteredImageIds().size(), 2U);
+
   SetVerifiedGeometry(&graph, 1, 3, Geometry(Pose3{}, kNumPoints));
   ModelMergeOptions options;
   options.min_num_correspondences = 6;
