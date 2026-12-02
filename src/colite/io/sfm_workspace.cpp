@@ -314,12 +314,37 @@ void ReadColmapValue(std::ifstream* file, T* value) {
   std::memcpy(value, bytes.data(), sizeof(T));
 }
 
+std::streampos ColmapBinaryEnd(std::ifstream* file) {
+  file->seekg(0, std::ios::end);
+  const std::streampos end = file->tellg();
+  file->seekg(0, std::ios::beg);
+  if (!*file || end < std::streampos(0)) {
+    throw std::runtime_error("Failed to determine COLMAP binary file size");
+  }
+  return end;
+}
+
+void RequireColmapRecords(std::ifstream* file, std::streampos end,
+                          std::uint64_t count, std::size_t record_bytes,
+                          const char* field) {
+  const std::streampos current = file->tellg();
+  if (current < std::streampos(0) || current > end ||
+      count > static_cast<std::uint64_t>(end - current) / record_bytes) {
+    throw std::runtime_error(std::string("COLMAP binary ") + field +
+                             " count exceeds remaining file data");
+  }
+}
+
 std::string ReadNullTerminated(std::ifstream* file) {
+  constexpr std::size_t kMaxImageNameBytes = 128 * 1024;
   std::string value;
   char character = '\0';
   while (file->get(character)) {
     if (character == '\0') {
       return value;
+    }
+    if (value.size() == kMaxImageNameBytes) {
+      throw std::runtime_error("COLMAP binary image name exceeds the size limit");
     }
     value.push_back(character);
   }
@@ -1628,8 +1653,15 @@ Reconstruction ReadColmapBinaryReconstruction(
   }
 
   Reconstruction reconstruction;
+  const auto cameras_end = ColmapBinaryEnd(&cameras_file);
+  const auto images_end = ColmapBinaryEnd(&images_file);
+  const auto points_end = ColmapBinaryEnd(&points_file);
   std::uint64_t num_cameras = 0;
   ReadColmapValue(&cameras_file, &num_cameras);
+  RequireColmapRecords(&cameras_file, cameras_end, num_cameras,
+                       sizeof(CameraId) + sizeof(std::int32_t) +
+                           2 * sizeof(std::uint64_t),
+                       "camera");
   for (std::uint64_t index = 0; index < num_cameras; ++index) {
     Camera camera;
     std::int32_t model_id = -1;
@@ -1662,6 +1694,10 @@ Reconstruction ReadColmapBinaryReconstruction(
 
   std::uint64_t num_images = 0;
   ReadColmapValue(&images_file, &num_images);
+  RequireColmapRecords(&images_file, images_end, num_images,
+                       sizeof(ImageId) + 7 * sizeof(double) + sizeof(CameraId) +
+                           sizeof(char) + sizeof(std::uint64_t),
+                       "image");
   for (std::uint64_t index = 0; index < num_images; ++index) {
     Image image;
     Pose3 pose;
@@ -1677,9 +1713,12 @@ Reconstruction ReadColmapBinaryReconstruction(
     image.name = ReadNullTerminated(&images_file);
     std::uint64_t num_points2d = 0;
     ReadColmapValue(&images_file, &num_points2d);
-    if (num_points2d > std::numeric_limits<Point2DIdx>::max()) {
+    if (num_points2d > kInvalidPoint2DIdx ||
+        num_points2d > image.points2d.max_size()) {
       throw std::runtime_error("COLMAP binary image has too many 2D points");
     }
+    RequireColmapRecords(&images_file, images_end, num_points2d,
+                         2 * sizeof(double) + sizeof(Point3DId), "2D point");
     image.points2d.reserve(static_cast<std::size_t>(num_points2d));
     for (std::uint64_t point_index = 0; point_index < num_points2d;
          ++point_index) {
@@ -1703,6 +1742,10 @@ Reconstruction ReadColmapBinaryReconstruction(
 
   std::uint64_t num_points3d = 0;
   ReadColmapValue(&points_file, &num_points3d);
+  RequireColmapRecords(&points_file, points_end, num_points3d,
+                       sizeof(Point3DId) + 4 * sizeof(double) +
+                           3 * sizeof(std::uint8_t) + sizeof(std::uint64_t),
+                       "3D point");
   for (std::uint64_t index = 0; index < num_points3d; ++index) {
     Point3D point;
     ReadColmapValue(&points_file, &point.id);
@@ -1715,6 +1758,11 @@ Reconstruction ReadColmapBinaryReconstruction(
     ReadColmapValue(&points_file, &point.reprojection_error);
     std::uint64_t track_length = 0;
     ReadColmapValue(&points_file, &track_length);
+    if (track_length > point.track.elements.max_size()) {
+      throw std::runtime_error("COLMAP binary point track is too large");
+    }
+    RequireColmapRecords(&points_file, points_end, track_length,
+                         sizeof(ImageId) + sizeof(Point2DIdx), "track");
     point.track.elements.reserve(static_cast<std::size_t>(track_length));
     for (std::uint64_t track_index = 0; track_index < track_length;
          ++track_index) {

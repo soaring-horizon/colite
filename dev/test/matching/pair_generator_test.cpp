@@ -13,6 +13,27 @@
 namespace colite {
 namespace {
 
+TEST(VocabularyTreeTest, RejectsInconsistentLeafWordsAndReadsLegacyTrees) {
+  const auto path =
+      std::filesystem::temp_directory_path() / "colite_vocab_read_test.txt";
+  {
+    std::ofstream file(path);
+    file << "COLITE_VOCAB_TREE 2 1 2 1 3 2\n"
+            "-1 2 1 2 0\n"
+            "0 0 0.25\n"
+            "0 0 0.75\n";
+  }
+  EXPECT_THROW(VocabularyTree::Read(path), std::invalid_argument);
+  {
+    std::ofstream file(path);
+    file << "COLITE_VOCAB_TREE 1 2\n0 0.25\n0 0.75\n";
+  }
+  const auto tree = VocabularyTree::Read(path);
+  EXPECT_EQ(tree.NumVisualWords(), 2U);
+  EXPECT_EQ(tree.Assign({0, 0.75F}), 1U);
+  std::filesystem::remove(path);
+}
+
 std::vector<Image> MakeImages(const std::size_t count) {
   std::vector<Image> images;
   images.reserve(count);

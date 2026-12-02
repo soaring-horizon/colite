@@ -268,6 +268,10 @@ TEST(SfmWorkspaceTest, RoundTripsBinaryPosesColorsAndTracks) {
   EXPECT_EQ(loaded.GetImage(7).points2d[0].point3d_id, 42U);
   EXPECT_DOUBLE_EQ(loaded_point.reprojection_error, 0.125);
   EXPECT_DOUBLE_EQ(loaded_text.GetPoint3D(42).reprojection_error, 0.125);
+  const auto points_path = root / "points3D.bin";
+  std::filesystem::resize_file(points_path,
+                               std::filesystem::file_size(points_path) - 1);
+  EXPECT_THROW(ReadColmapBinaryReconstruction(root), std::runtime_error);
   std::filesystem::remove_all(root);
 }
 
