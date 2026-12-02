@@ -171,6 +171,31 @@ TEST(MeshTexturingTest, RejectsMismatchedImageDimensions) {
                std::invalid_argument);
 }
 
+TEST(MeshTexturingTest, PadsDarkRegionsWithTheirOwnColor) {
+  auto view = MakeTextureView();
+  const cv::Vec3b dark(18, 9, 24);
+  view.image.setTo(cv::Scalar(dark[0], dark[1], dark[2]));
+  MeshTexturingOptions options;
+  options.atlas_size = 64;
+  options.visibility_resolution = 64;
+  options.inpaint_radius = 0;
+  const auto original = TextureMesh(MakeTexturingPlane(), {view}, options);
+  options.inpaint_radius = 3;
+  const auto padded = TextureMesh(MakeTexturingPlane(), {view}, options);
+  EXPECT_EQ(padded.texture_atlas.at<cv::Vec3b>(0, 0), cv::Vec3b(127, 127, 127));
+  int added = 0;
+  for (int y = 0; y < padded.texture_atlas.rows; ++y) {
+    for (int x = 0; x < padded.texture_atlas.cols; ++x) {
+      const auto pixel = padded.texture_atlas.at<cv::Vec3b>(y, x);
+      if (pixel != original.texture_atlas.at<cv::Vec3b>(y, x)) {
+        EXPECT_EQ(pixel, dark);
+        ++added;
+      }
+    }
+  }
+  EXPECT_GT(added, 0);
+}
+
 TEST(MeshTexturingTest, RejectsOccludedBackPlane) {
   DenseTriangleMesh mesh = MakeTexturingPlane();
   DenseTriangleMesh back = MakeTexturingPlane();
