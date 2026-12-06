@@ -36,6 +36,15 @@ TEST(AlikedExtractorTest, ResizesLongestEdgeAndPreservesSourceDimensions) {
   EXPECT_EQ(tensor.padded_width, 64);
   EXPECT_EQ(tensor.padded_height, 32);
 }
+TEST(AlikedExtractorTest, KeepsAValidShortEdgeWhenDownsamplingPanoramas) {
+  const cv::Mat image(1, 256, CV_8UC3, cv::Scalar(10, 20, 30));
+  const auto tensor = PrepareAlikedImageTensor(image, 32);
+  EXPECT_EQ(tensor.inference_width, 32);
+  EXPECT_EQ(tensor.inference_height, 1);
+  EXPECT_EQ(tensor.padded_height, 32);
+  EXPECT_EQ(tensor.data.size(), 32U * 32U * 3U);
+}
+
 TEST(AlikedExtractorTest, RejectsInvalidInputAndOptions) {
   EXPECT_THROW(PrepareAlikedImageTensor(cv::Mat()), std::invalid_argument);
   cv::Mat image(32, 32, CV_8UC3, cv::Scalar::all(0));

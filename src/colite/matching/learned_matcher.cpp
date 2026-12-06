@@ -129,9 +129,10 @@ struct LightGlueInput {
 LightGlueInput PrepareLightGlueInput(const FeatureSet& features,
                                      const int width,
                                      const int height) {
-  if (width <= 0 || height <= 0 || features.descriptors.rows() !=
-                                     static_cast<Eigen::Index>(
-                                         features.keypoints.size())) {
+  if (width <= 0 || height <= 0 ||
+      features.keypoints.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()) ||
+      features.descriptors.cols() <= 0 || features.descriptors.cols() > std::numeric_limits<int>::max() ||
+      features.descriptors.rows() != static_cast<Eigen::Index>(features.keypoints.size())) {
     throw std::invalid_argument("Invalid LightGlue feature/image dimensions");
   }
   LightGlueInput input;
@@ -144,8 +145,9 @@ LightGlueInput PrepareLightGlueInput(const FeatureSet& features,
   input.orientations.resize(input.num_features);
   for (int idx = 0; idx < input.num_features; ++idx) {
     const FeatureKeypoint& keypoint = features.keypoints[idx];
-    input.keypoints[2 * idx] = keypoint.x - 0.5F;
-    input.keypoints[2 * idx + 1] = keypoint.y - 0.5F;
+    const auto offset = static_cast<std::size_t>(idx) * 2;
+    input.keypoints[offset] = keypoint.x - 0.5F;
+    input.keypoints[offset + 1] = keypoint.y - 0.5F;
     input.scales[idx] = keypoint.scale;
     input.orientations[idx] =
         keypoint.orientation * static_cast<float>(3.14159265358979323846 / 180.0);
@@ -228,10 +230,13 @@ std::vector<FeatureMatch> MatchFeatureSetsLightGlue(
   if (features1.extractor_type != features2.extractor_type ||
       !IsFeatureMatcherCompatible(features1.extractor_type,
                                   options.matcher_type) ||
-      options.min_score < 0.0F || options.min_score > 1.0F ||
-      options.num_threads == 0) {
+      !std::isfinite(options.min_score) || options.min_score < 0.0F ||
+      options.min_score > 1.0F || options.num_threads == 0 ||
+      image_width1 <= 0 || image_height1 <= 0 ||
+      image_width2 <= 0 || image_height2 <= 0) {
     throw std::invalid_argument("Invalid LightGlue feature contract or options");
   }
+  if (features1.keypoints.empty() || features2.keypoints.empty()) return {};
 #if defined(COLITE_ENABLE_ONNX)
   features::OnnxModel& model = CachedLightGlueModel(options);
   const std::size_t input_count = model.InputNames().size();
@@ -326,7 +331,10 @@ std::vector<FeatureMatch> MatchFeatureSetsLightGlue(
   } else if (match_info.GetElementType() == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) {
     const float* indices = outputs[0].GetTensorData<float>();
     for (int idx = 0; idx < input1.num_features; ++idx) {
-      append(idx, static_cast<std::int64_t>(std::llround(indices[idx])));
+      const float candidate = indices[idx];
+      if (std::isfinite(candidate) && candidate >= 0.0F && candidate < input2.num_features) {
+        append(idx, std::llround(candidate));
+      }
     }
   } else {
     throw std::runtime_error("Unsupported LightGlue match index type");

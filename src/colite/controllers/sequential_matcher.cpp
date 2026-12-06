@@ -172,7 +172,7 @@ std::vector<std::pair<std::string, std::string>> GeometryCacheEntries(
            std::to_string(options.guided_min_inlier_gain)},
           {"keep_degenerate", "1"},
           {"algorithm_version",
-           "two_view_colmap4_v10_guided_geometry"},
+           "two_view_colmap4_v11_guided_window"},
           {"min_num_iterations", std::to_string(options.two_view_geometry.min_num_iterations)},
           {"max_num_iterations", std::to_string(options.two_view_geometry.max_num_iterations)},
           {"confidence", SfmNumberKey(options.two_view_geometry.confidence)}};

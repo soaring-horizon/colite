@@ -1114,7 +1114,7 @@ std::string ReconFrontendConfigHash(
     const std::string& matching_hash) {
   return StableConfigHash({
       {"stage", "geometry"},
-      {"algorithm_version", "recon_sfm_geometry_v11_guided_geometry"},
+      {"algorithm_version", "recon_sfm_geometry_v12_guided_window"},
       {"matching_hash", matching_hash},
       {"guided_matching", options.guided_matching ? "1" : "0"},
       {"guided_ratio", ConfigDouble(options.guided_match_ratio)},

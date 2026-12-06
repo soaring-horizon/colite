@@ -47,6 +47,10 @@ void ValidateSiftFeatureSet(const FeatureSet& features,
     throw std::invalid_argument(
         "The selected matcher is not implemented for this descriptor contract.");
   }
+  if (features.descriptors.size() == 0 && features.descriptor_source &&
+      features.descriptor_source->Rows() > 0) {
+    throw std::invalid_argument("Materialize deferred descriptors before SIFT matching.");
+  }
   if (!features.keypoints.empty() && features.descriptors.size() != 0 &&
       features.descriptors.rows() !=
           static_cast<Eigen::Index>(features.keypoints.size())) {
@@ -203,32 +207,40 @@ struct FeatureGrid {
   static constexpr double kCellSize = 16.0;
   int num_columns = 1;
   int num_rows = 1;
+  double max_x = 0.0;
+  double max_y = 0.0;
+  bool scan_all = false;
   std::vector<std::vector<int>> cells;
 };
 
 FeatureGrid BuildFeatureGrid(const FeatureSet& features) {
-  double max_x = 0.0;
-  double max_y = 0.0;
-  for (const FeatureKeypoint& keypoint : features.keypoints) {
-    max_x = std::max(max_x, static_cast<double>(keypoint.x));
-    max_y = std::max(max_y, static_cast<double>(keypoint.y));
-  }
   FeatureGrid grid;
-  grid.num_columns =
-      std::max(1, static_cast<int>(max_x / FeatureGrid::kCellSize) + 1);
-  grid.num_rows =
-      std::max(1, static_cast<int>(max_y / FeatureGrid::kCellSize) + 1);
-  grid.cells.resize(static_cast<std::size_t>(grid.num_columns * grid.num_rows));
+  for (const FeatureKeypoint& keypoint : features.keypoints) {
+    if (!std::isfinite(keypoint.x) || !std::isfinite(keypoint.y)) continue;
+    grid.max_x = std::max(grid.max_x, std::abs(static_cast<double>(keypoint.x)));
+    grid.max_y = std::max(grid.max_y, std::abs(static_cast<double>(keypoint.y)));
+    if (keypoint.x < 0.0F || keypoint.y < 0.0F) grid.scan_all = true;
+  }
+  const double columns = std::floor(grid.max_x / FeatureGrid::kCellSize) + 1.0;
+  const double rows = std::floor(grid.max_y / FeatureGrid::kCellSize) + 1.0;
+  // Sparse or unusually broad coordinate domains use exact search without
+  // allocating a dense grid full of empty cells.
+  constexpr double kMaxGridCells = 1000000.0;
+  grid.scan_all |= columns * rows > kMaxGridCells;
+  if (!grid.scan_all) {
+    grid.num_columns = static_cast<int>(columns);
+    grid.num_rows = static_cast<int>(rows);
+  }
+  grid.cells.resize(static_cast<std::size_t>(grid.num_columns) * grid.num_rows);
+  if (features.keypoints.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+    throw std::length_error("Too many keypoints for the guided descriptor matcher.");
+  }
   for (int idx = 0; idx < static_cast<int>(features.keypoints.size()); ++idx) {
     const FeatureKeypoint& keypoint = features.keypoints[idx];
-    const int column = std::clamp(
-        static_cast<int>(keypoint.x / FeatureGrid::kCellSize), 0,
-        grid.num_columns - 1);
-    const int row = std::clamp(
-        static_cast<int>(keypoint.y / FeatureGrid::kCellSize), 0,
-        grid.num_rows - 1);
-    grid.cells[static_cast<std::size_t>(row * grid.num_columns + column)]
-        .push_back(idx);
+    if (!std::isfinite(keypoint.x) || !std::isfinite(keypoint.y)) continue;
+    const int column = grid.scan_all ? 0 : static_cast<int>(keypoint.x / FeatureGrid::kCellSize);
+    const int row = grid.scan_all ? 0 : static_cast<int>(keypoint.y / FeatureGrid::kCellSize);
+    grid.cells[static_cast<std::size_t>(row) * grid.num_columns + column].push_back(idx);
   }
   return grid;
 }
@@ -244,8 +256,22 @@ GuidedCandidateIndex BuildGuidedCandidateIndex(
     const FeatureGrid& grid,
     const Eigen::Matrix3d& fundamental_matrix,
     const double max_sampson_error_px) {
-  const double max_squared_error =
-      max_sampson_error_px * max_sampson_error_px;
+  const double train_normal_bound = std::hypot(
+      std::abs(fundamental_matrix(0, 0)) * grid.max_x +
+          std::abs(fundamental_matrix(1, 0)) * grid.max_y +
+          std::abs(fundamental_matrix(2, 0)),
+      std::abs(fundamental_matrix(0, 1)) * grid.max_x +
+          std::abs(fundamental_matrix(1, 1)) * grid.max_y +
+          std::abs(fundamental_matrix(2, 1)));
+  const auto bounds = [](double center, double radius, int cells) {
+    if (!std::isfinite(center) || !std::isfinite(radius)) {
+      return std::pair<int, int>{0, cells - 1};
+    }
+    const auto clamp_cell = [cells](double cell) {
+      return static_cast<int>(std::clamp(cell, 0.0, static_cast<double>(cells - 1)));
+    };
+    return std::pair<int, int>{clamp_cell(center - radius), clamp_cell(center + radius)};
+  };
   GuidedCandidateIndex index;
   index.offsets.resize(query_keypoints.size() + 1, 0);
   index.indices.reserve(query_keypoints.size() * 32);
@@ -266,7 +292,8 @@ GuidedCandidateIndex BuildGuidedCandidateIndex(
     const double line_normal_squared =
         line_x * line_x + line_y * line_y;
     if (!std::isfinite(line_x) || !std::isfinite(line_y) ||
-        !std::isfinite(line_z) || line_normal_squared <= 0.0) {
+        !std::isfinite(line_z) || !std::isfinite(line_normal_squared) ||
+        line_normal_squared <= 0.0) {
       index.offsets[static_cast<std::size_t>(query_idx) + 1] =
           static_cast<int>(index.indices.size());
       continue;
@@ -284,40 +311,41 @@ GuidedCandidateIndex BuildGuidedCandidateIndex(
             train.x * line_x + train.y * line_y + line_z;
         const double denominator =
             line_normal_squared + ftx2_x * ftx2_x + ftx2_y * ftx2_y;
-        if (denominator > 0.0 && std::isfinite(denominator) &&
-            residual * residual <= max_squared_error * denominator) {
+        if (denominator > 0.0 && std::isfinite(denominator) && std::isfinite(residual) &&
+            std::abs(residual) / std::sqrt(denominator) <= max_sampson_error_px) {
+          if (index.indices.size() == static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+            throw std::length_error("Too many guided descriptor candidates.");
+          }
           index.indices.push_back(train_idx);
         }
       }
     };
-    constexpr int kCellRadius = 4;
-    if (std::abs(line_y) >= std::abs(line_x)) {
+    const double band = max_sampson_error_px *
+        std::hypot(std::sqrt(line_normal_squared), train_normal_bound);
+    if (grid.scan_all) {
+      append_cell_candidates(grid.cells.front());
+    } else if (std::abs(line_y) >= std::abs(line_x)) {
+      const double scale = line_y * FeatureGrid::kCellSize;
+      const double radius = band / std::abs(scale) + 0.5;
       for (int column = 0; column < grid.num_columns; ++column) {
         const double x = (column + 0.5) * FeatureGrid::kCellSize;
-        const int center_row = static_cast<int>(
-            (-(line_x * x + line_z) / line_y) /
-            FeatureGrid::kCellSize);
-        for (int row = std::max(0, center_row - kCellRadius);
-             row <= std::min(grid.num_rows - 1, center_row + kCellRadius);
-             ++row) {
-          const auto& cell = grid.cells[static_cast<std::size_t>(
-              row * grid.num_columns + column)];
-          append_cell_candidates(cell);
+        const auto [low, high] = bounds(-(line_x * x + line_z) / scale,
+                                        radius, grid.num_rows);
+        for (int row = low; row <= high; ++row) {
+          append_cell_candidates(grid.cells[static_cast<std::size_t>(row) *
+                                             grid.num_columns + column]);
         }
       }
     } else {
+      const double scale = line_x * FeatureGrid::kCellSize;
+      const double radius = band / std::abs(scale) + 0.5;
       for (int row = 0; row < grid.num_rows; ++row) {
         const double y = (row + 0.5) * FeatureGrid::kCellSize;
-        const int center_column = static_cast<int>(
-            (-(line_y * y + line_z) / line_x) /
-            FeatureGrid::kCellSize);
-        for (int column = std::max(0, center_column - kCellRadius);
-             column <= std::min(grid.num_columns - 1,
-                               center_column + kCellRadius);
-             ++column) {
-          const auto& cell = grid.cells[static_cast<std::size_t>(
-              row * grid.num_columns + column)];
-          append_cell_candidates(cell);
+        const auto [low, high] = bounds(-(line_y * y + line_z) / scale,
+                                        radius, grid.num_columns);
+        for (int column = low; column <= high; ++column) {
+          append_cell_candidates(grid.cells[static_cast<std::size_t>(row) *
+                                             grid.num_columns + column]);
         }
       }
     }
@@ -378,7 +406,8 @@ std::vector<int> FindBestMatchesOneWayIndex(const DistanceMatrix& indices,
                                             const double max_ratio,
                                             const double max_distance) {
   const int max_l2_dist = static_cast<int>(
-      kSqSiftDescriptorNorm * max_distance * max_distance);
+      std::min(kSqSiftDescriptorNorm * max_distance * max_distance,
+               static_cast<double>(std::numeric_limits<int>::max())));
 
   std::vector<int> matches(static_cast<std::size_t>(indices.rows()), -1);
   for (int query_idx = 0; query_idx < indices.rows(); ++query_idx) {
@@ -646,8 +675,9 @@ std::vector<FeatureMatch> MatchPreparedFeatureSets(
     throw std::invalid_argument(
         "Prepared matcher type does not match matching options.");
   }
-  if (options.max_ratio <= 0.0 || options.max_distance <= 0.0) {
-    throw std::invalid_argument("Matching thresholds must be positive.");
+  if (!std::isfinite(options.max_ratio) || !std::isfinite(options.max_distance) ||
+      options.max_ratio <= 0.0 || options.max_distance <= 0.0) {
+    throw std::invalid_argument("Matching thresholds must be finite and positive.");
   }
   if (features1.impl_->descriptor_cols != features2.impl_->descriptor_cols &&
       !features1.impl_->Empty() && !features2.impl_->Empty()) {
@@ -704,7 +734,9 @@ std::vector<FeatureMatch> MatchPreparedFeatureSetsGuidedFundamental(
     const double max_sampson_error_px,
     const DescriptorMatchingOptions& options,
     GuidedDescriptorMatchingStats* stats) {
-  if (fundamental_matrix.norm() <= 0.0 || max_sampson_error_px < 0.0 ||
+  if (!fundamental_matrix.allFinite() || fundamental_matrix.norm() <= 0.0 ||
+      !std::isfinite(max_sampson_error_px) || max_sampson_error_px < 0.0 ||
+      !std::isfinite(options.max_ratio) || !std::isfinite(options.max_distance) ||
       options.max_ratio <= 0.0 || options.max_distance <= 0.0) {
     return {};
   }
@@ -935,11 +967,11 @@ std::vector<FeatureMatch> MatchDescriptors(
     const DescriptorMatrix& descriptors1,
     const DescriptorMatrix& descriptors2,
     const DescriptorMatchingOptions& options) {
-  if (options.max_ratio <= 0.0) {
-    throw std::invalid_argument("max_ratio must be positive.");
+  if (!std::isfinite(options.max_ratio) || options.max_ratio <= 0.0) {
+    throw std::invalid_argument("max_ratio must be finite and positive.");
   }
-  if (options.max_distance <= 0.0) {
-    throw std::invalid_argument("max_distance must be positive.");
+  if (!std::isfinite(options.max_distance) || options.max_distance <= 0.0) {
+    throw std::invalid_argument("max_distance must be finite and positive.");
   }
   if (descriptors1.cols() != descriptors2.cols() &&
       descriptors1.size() != 0 && descriptors2.size() != 0) {

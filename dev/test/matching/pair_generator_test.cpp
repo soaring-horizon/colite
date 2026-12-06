@@ -119,6 +119,10 @@ TEST(MatchingPairGeneratorTest, SpatialRejectsImagesWithoutPriors) {
 
   EXPECT_THROW(GenerateMatchingPairs(MakeImages(2), options),
                std::invalid_argument);
+  auto images = MakeImages(2);
+  images[0].prior_position = Eigen::Vector3d::Zero();
+  images[1].prior_position = Eigen::Vector3d(std::numeric_limits<double>::quiet_NaN(), 0, 0);
+  EXPECT_THROW(GenerateMatchingPairs(images, options), std::invalid_argument);
 }
 
 TEST(MatchingPairGeneratorTest, TransitiveOnlyProposesNewVerifiedPathPairs) {

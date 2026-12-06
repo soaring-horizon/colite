@@ -310,6 +310,24 @@ TEST(DescriptorMatcherTest, CudaGuidedSearchVisitsRowsBeyondOneGrid) {
   EXPECT_EQ(result.forward.back().best_dot, dimensions * 25 * 25);
 }
 
+TEST(DescriptorMatcherTest, GuidedSearchUsesTheRequestedSampsonBand) {
+  FeatureSet query, train;
+  query.keypoints.push_back({10.0F, 10.0F});
+  train.keypoints.push_back({20.0F, 106.0F});
+  train.keypoints.push_back({20.0F, 260.0F});
+  query.descriptors = MakeUnitSiftDescriptors({0});
+  train.descriptors = MakeUnitSiftDescriptors({0, 0});
+  Eigen::Matrix3d fundamental = Eigen::Matrix3d::Zero();
+  fundamental(1, 2) = -1.0;
+  fundamental(2, 1) = 1.0;
+  DescriptorMatchingOptions options;
+  options.mutual_check = false;
+  EXPECT_TRUE(MatchFeatureSetsGuidedFundamental(query, train, fundamental, 40.0, options).empty());
+  const auto matches = MatchFeatureSetsGuidedFundamental(query, train, fundamental, 80.0, options);
+  ASSERT_EQ(matches.size(), 1U);
+  EXPECT_EQ(matches.front().idx2, 0U);
+}
+
 TEST(DescriptorMatcherTest, GuidedSearchRecoversMatchBehindOffEpipolarDistractor) {
   FeatureSet features1;
   FeatureSet features2;

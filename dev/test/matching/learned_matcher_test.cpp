@@ -51,6 +51,16 @@ TEST(LearnedMatcherTest, AppliesCosineThresholdAndRatio) {
             1U);
 }
 
+TEST(LearnedMatcherTest, LightGlueReturnsNoMatchesForAFeaturelessImage) {
+  FeatureSet empty = MakeAlikedFeatures(DescriptorMatrix(0, 128));
+  FeatureSet detected = MakeAlikedFeatures(DescriptorMatrix::Ones(1, 128));
+  detected.keypoints.push_back({});
+  LightGlueMatchingOptions options;
+  options.matcher_type = FeatureMatcherType::kAlikedLightGlue;
+  EXPECT_TRUE(MatchFeatureSetsLightGlue(empty, 64, 64, detected, 64, 64, options).empty());
+  EXPECT_TRUE(MatchFeatureSetsLightGlue(detected, 64, 64, empty, 64, 64, options).empty());
+}
+
 TEST(LearnedMatcherTest, RejectsSiftAndVariantMismatch) {
   DescriptorMatrix descriptors = DescriptorMatrix::Identity(2, 2);
   FeatureSet aliked = MakeAlikedFeatures(descriptors);
