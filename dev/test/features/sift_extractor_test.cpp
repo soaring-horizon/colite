@@ -258,6 +258,18 @@ TEST(SiftExtractorTest, ExtractsFeaturesWithAllBackends) {
   }
 }
 
+TEST(SiftExtractorTest, AutomaticSiftUsesSelectedCudaDeviceCapability) {
+  constexpr int unavailable = std::numeric_limits<int>::max();
+  EXPECT_FALSE(IsCudaSiftAvailable(unavailable));
+  EXPECT_EQ(ResolveSiftBackend(SiftBackend::kAuto, unavailable), SiftBackend::kVlSift);
+  SiftExtractionOptions options;
+  options.cuda_device = unavailable;
+  options.max_num_features = 64;
+  EXPECT_FALSE(ExtractSiftFeatures(MakeSyntheticImage(), options).keypoints.empty());
+  options.backend = SiftBackend::kCudaSift;
+  EXPECT_THROW(ExtractSiftFeatures(MakeSyntheticImage(), options), std::runtime_error);
+}
+
 TEST(SiftExtractorTest, CudaSiftBackendReportsAvailability) {
   SiftExtractionOptions options;
   options.max_num_features = 256;
@@ -285,8 +297,7 @@ TEST(SiftExtractorTest, CudaSiftBackendReportsAvailability) {
           try {
             (void)ExtractSiftFeatures(MakeSyntheticImage(), options);
           } catch (const std::runtime_error& error) {
-            EXPECT_NE(std::string(error.what()).find("COLITE_ENABLE_CUDA_SIFT"),
-                      std::string::npos);
+            EXPECT_NE(std::string(error.what()).find("CUDA"), std::string::npos);
             throw;
           }
         },

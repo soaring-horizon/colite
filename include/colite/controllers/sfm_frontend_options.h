@@ -35,21 +35,29 @@ inline int EffectiveSfmImageSize(const SfmFeatureExecutionOptions& options,
 
 inline SiftExtractionOptions ResolveSfmSiftOptions(
     const SfmFeatureExecutionOptions& execution, SiftBackend backend, int maximum) {
+  if (execution.gpu_index < -1) {
+    throw std::invalid_argument("FeatureExtraction.gpu_index must be -1 or a single device index");
+  }
   SiftExtractionOptions sift = execution.sift;
+  sift.cuda_device = std::max(0, execution.gpu_index);
   const bool gpu_backend = backend == SiftBackend::kCudaSift || backend == SiftBackend::kCudaVlSift;
   if (execution.use_gpu.has_value() && backend != SiftBackend::kAuto &&
       *execution.use_gpu != gpu_backend) {
     throw std::invalid_argument("FeatureExtraction.use_gpu conflicts with Colite.feature_extractor");
   }
   if (backend == SiftBackend::kAuto) {
-    const bool gpu = execution.use_gpu.value_or(IsCudaSiftAvailable());
-    backend = gpu ? SiftBackend::kCudaVlSift : SiftBackend::kVlSift;
+    if (!execution.use_gpu.has_value()) {
+      backend = ResolveSiftBackend(backend, sift.cuda_device);
+    } else {
+      backend = *execution.use_gpu ? SiftBackend::kCudaVlSift : SiftBackend::kVlSift;
+    }
   }
   if ((backend == SiftBackend::kCudaSift || backend == SiftBackend::kCudaVlSift) &&
-      !IsCudaSiftAvailable()) throw std::invalid_argument("GPU SIFT is unavailable; set FeatureExtraction.use_gpu=0");
-  if (execution.gpu_index < -1) throw std::invalid_argument("FeatureExtraction.gpu_index must be -1 or a single device index");
+      !IsCudaSiftAvailable(sift.cuda_device)) {
+    throw std::invalid_argument("GPU SIFT device " + std::to_string(sift.cuda_device) +
+        " is unavailable or does not support CUDA memory pools; set FeatureExtraction.use_gpu=0");
+  }
   sift.backend = backend;
-  sift.cuda_device = std::max(0, execution.gpu_index);
   sift.max_num_features = maximum;
   sift.max_image_size = EffectiveSfmImageSize(execution, FeatureExtractorType::kSift);
   return sift;
@@ -69,7 +77,9 @@ inline DescriptorMatcherBackend ResolveSfmMatchingBackend(
 inline std::string SfmFeatureExecutionKey(const SfmFeatureExecutionOptions& execution) {
   const auto& sift = execution.sift;
   std::ostringstream key;
-  key << std::setprecision(17) << execution.use_gpu.value_or(IsCudaSiftAvailable()) << ','
+  const bool use_gpu = execution.use_gpu.has_value() ? *execution.use_gpu
+      : IsCudaSiftAvailable(std::max(0, execution.gpu_index));
+  key << std::setprecision(17) << use_gpu << ','
       << execution.gpu_index << ',' << execution.max_image_size << ','
       << sift.num_octaves << ',' << sift.num_octave_layers << ','
       << sift.upsample_first_octave << ',' << sift.peak_threshold << ','

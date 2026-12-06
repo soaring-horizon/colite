@@ -27,7 +27,7 @@ enum class SiftBackend {
 const char* SiftBackendName(SiftBackend backend);
 SiftBackend SiftBackendFromName(std::string_view name);
 // 将 auto 解析为当前主机实际使用的后端；有可用 CUDA 设备时优先 CUDA VLFeat。
-SiftBackend ResolveSiftBackend(SiftBackend requested);
+SiftBackend ResolveSiftBackend(SiftBackend requested, int cuda_device = 0);
 
 // SIFT 特征提取配置。
 struct SiftExtractionOptions {
@@ -59,7 +59,7 @@ struct SiftExtractionOptions {
 };
 
 // 返回 CudaSift 后端在当前构建和运行时环境下是否可用。
-bool IsCudaSiftAvailable();
+bool IsCudaSiftAvailable(int cuda_device = 0);
 
 // 从灰度或彩色图像中提取 SIFT 特征。图像容器仍使用 cv::Mat。
 FeatureSet ExtractSiftFeatures(const cv::Mat& image,

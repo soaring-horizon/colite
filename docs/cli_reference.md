@@ -106,7 +106,7 @@ $COLITE feature_extractor --image_path dev/data/building-18 \
 | `SiftExtraction.max_num_features` | 8192；只接受 SIFT。CPU VLFeat 按基础点整层保留；GPU 与 COLMAP 的 -tc2 一样在方向展开后再次按整层限额，边界层可使数量超过预算 |
 | `AlikedExtraction.max_num_features`、`min_score` | 2048 / 0.2；只接受 ALIKED |
 | `AlikedExtraction.n16rot_model_path`、`n32_model_path` | 本地 ONNX 路径，必须对应选定模型；没有自动下载默认 URI 的行为 |
-| `Colite.feature_extractor` | auto / vlsift / cvsift / cuda_opencv / cuda_vlfeat；auto 统一选择 CUDA VLFeat 或 CPU VLFeat |
+| `Colite.feature_extractor` | auto / vlsift / cvsift / cuda_opencv / cuda_vlfeat。自动模式在所选设备支持 CUDA 内存池时使用 CUDA VLFeat，否则使用 CPU VLFeat |
 | `FeatureExtraction.max_image_size` | 非正数按类型自动选择：SIFT 3200、ALIKED 1600；缩放提取后关键点回映原图，Camera 尺寸保持原始值 |
 | `FeatureExtraction.use_gpu`、`gpu_index` | CPU/GPU 选择；单设备整数，-1 自动选设备 0。多 GPU CSV 暂不支持 |
 | `SiftExtraction.first_octave`、`num_octaves`、`octave_resolution` | -1 / 4 / 3；first_octave 当前支持 -1 或 0 |

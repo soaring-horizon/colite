@@ -334,11 +334,11 @@ SiftBackend SiftBackendFromName(std::string_view name) {
   throw std::invalid_argument("Unsupported SIFT backend: " + normalized);
 }
 
-SiftBackend ResolveSiftBackend(const SiftBackend requested) {
+SiftBackend ResolveSiftBackend(const SiftBackend requested, const int cuda_device) {
   if (requested != SiftBackend::kAuto) {
     return requested;
   }
-  return IsCudaSiftAvailable() ? SiftBackend::kCudaVlSift
+  return IsCudaSiftAvailable(cuda_device) ? SiftBackend::kCudaVlSift
                                : SiftBackend::kVlSift;
 }
 
@@ -370,7 +370,7 @@ FeatureSet ExtractSiftFeatures(const cv::Mat& image,
     return features;
   }
   const cv::Mat gray = ToGrayImage(image);
-  const SiftBackend backend = ResolveSiftBackend(options.backend);
+  const SiftBackend backend = ResolveSiftBackend(options.backend, options.cuda_device);
   switch (backend) {
     case SiftBackend::kAuto:
       break;
@@ -392,7 +392,7 @@ FeatureSet ExtractSiftFeaturesFromFile(const std::filesystem::path& image_path,
   if (image.empty()) {
     throw std::runtime_error("Failed to read image: " + image_path.string());
   }
-  const auto backend = ResolveSiftBackend(options.backend);
+  const auto backend = ResolveSiftBackend(options.backend, options.cuda_device);
   if ((backend == SiftBackend::kCudaSift || backend == SiftBackend::kCudaVlSift) &&
       (options.max_image_size <= 0 ||
        std::max(image.cols, image.rows) <= options.max_image_size)) {

@@ -1382,7 +1382,8 @@ int ReconSfmController::Run(std::ostream& out) const {
                                         resolved_feature_backend))
                                   : std::string(FeatureExtractorTypeName(
                                         options.feature_extractor_type));
-  run_stats.cuda_sift_available = IsCudaSiftAvailable();
+  run_stats.cuda_sift_available =
+      IsCudaSiftAvailable(std::max(0, options.feature_execution.gpu_index));
   run_stats.cuda_matcher_available = IsCudaDescriptorMatcherAvailable();
   run_stats.onnx_cuda_available = IsOnnxCudaExecutionProviderAvailable();
   run_stats.learned_execution_provider =
