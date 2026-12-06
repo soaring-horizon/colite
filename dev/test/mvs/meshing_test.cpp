@@ -299,9 +299,9 @@ TEST(DelaunayMeshingTest, ReconstructsSyntheticVisibleSphere) {
   invalid = sparse;
   invalid.GetImage(first_observation.image_id).points2d[first_observation.point2d_idx].point3d_id = kInvalidPoint3DId;
   EXPECT_THROW(SparseDelaunayMeshing(options, invalid), std::invalid_argument);
-  invalid = sparse;
-  invalid.DeregisterImage(first_observation.image_id);
-  EXPECT_THROW(SparseDelaunayMeshing(options, invalid), std::invalid_argument);
+  auto deregistered = sparse;
+  deregistered.DeregisterImage(first_observation.image_id);
+  EXPECT_NO_THROW(SparseDelaunayMeshing(options, deregistered));
 }
 
 TEST(MeshSimplificationTest, KeepsSingleTriangleForSubunitTargetRatio) {

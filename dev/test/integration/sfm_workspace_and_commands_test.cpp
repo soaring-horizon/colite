@@ -233,8 +233,11 @@ TEST(SfmWorkspaceTest, RoundTripsBinaryPosesColorsAndTracks) {
     image.name = "folder/image " + std::to_string(image_id) + ".jpg";
     image.registered = true;
     image.cam_from_world = MappingCameraAt(static_cast<double>(image_id));
+    image.cam_from_world->q_cw.coeffs() *= 2.0;
     image.points2d.push_back(
         {Eigen::Vector2d(10.5 + image_id, 20.25), 0, 42});
+    // An external filter can leave a stale ID on an untracked observation.
+    image.points2d.push_back({Eigen::Vector2d(2.5, 3.25), 1, 99});
     reconstruction.AddImage(std::move(image));
   }
   Point3D point;
@@ -266,7 +269,11 @@ TEST(SfmWorkspaceTest, RoundTripsBinaryPosesColorsAndTracks) {
   EXPECT_EQ(loaded_point.color.y(), 101);
   EXPECT_EQ(loaded_point.color.z(), 249);
   EXPECT_EQ(loaded_point.track.elements.size(), 2U);
-  EXPECT_EQ(loaded.GetImage(7).points2d[0].point3d_id, 42U);
+  for (const Reconstruction* model : {&loaded, &loaded_text}) {
+    EXPECT_DOUBLE_EQ(model->GetImage(7).cam_from_world->q_cw.norm(), 1.0);
+    EXPECT_EQ(model->GetImage(7).points2d[0].point3d_id, 42U);
+    EXPECT_FALSE(model->GetImage(7).points2d[1].HasPoint3D());
+  }
   EXPECT_DOUBLE_EQ(loaded_point.reprojection_error, 0.125);
   EXPECT_DOUBLE_EQ(loaded_text.GetPoint3D(42).reprojection_error, 0.125);
   const auto points_path = root / "points3D.bin";

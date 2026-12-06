@@ -79,19 +79,32 @@ void Reconstruction::AddImage(Image image) {
   if (!ExistsCamera(image.camera_id)) {
     throw std::invalid_argument("Image references a missing camera.");
   }
-  if (image.registered) {
-    registered_image_ids_.insert(image.id);
+  if (image.registered && !image.HasPose()) {
+    throw std::invalid_argument("Registered image must have a pose.");
   }
-  images_.emplace(image.id, std::move(image));
+  const ImageId id = image.id;
+  const auto [it, inserted] = images_.emplace(id, std::move(image));
+  if (!inserted) {
+    throw std::invalid_argument("Image id already exists.");
+  }
+  if (it->second.registered) {
+    try {
+      registered_image_ids_.insert(id);
+    } catch (...) {
+      images_.erase(it);
+      throw;
+    }
+  }
 }
 
 Point3DId Reconstruction::AddPoint3D(const Eigen::Vector3d& xyz, Track track) {
   Point3D point3d;
-  point3d.id = next_point3d_id_++;
+  const Point3DId id = next_point3d_id_;
+  point3d.id = id;
   point3d.xyz = xyz;
   point3d.track = std::move(track);
   AddPoint3D(std::move(point3d));
-  return next_point3d_id_ - 1;
+  return id;
 }
 
 void Reconstruction::AddPoint3D(Point3D point3d) {
@@ -103,20 +116,28 @@ void Reconstruction::AddPoint3D(Point3D point3d) {
   }
 
   for (const TrackElement& element : point3d.track.elements) {
-    Image& image = GetImage(element.image_id);
+    const Image& image = GetImage(element.image_id);
     if (element.point2d_idx >= image.points2d.size()) {
       throw std::out_of_range("Track element references a missing 2D point.");
     }
-    Point2D& point2d = image.points2d[element.point2d_idx];
+    const Point2D& point2d = image.points2d[element.point2d_idx];
     if (point2d.HasPoint3D() && point2d.point3d_id != point3d.id) {
       throw std::invalid_argument("2D point is already linked to another 3D point.");
     }
-    point2d.point3d_id = point3d.id;
   }
 
-  next_point3d_id_ = std::max(next_point3d_id_, point3d.id + 1);
-  MarkPoint3DChanged(point3d.id);
-  points3d_.emplace(point3d.id, std::move(point3d));
+  const Point3DId id = point3d.id;
+  const auto it = points3d_.emplace(id, std::move(point3d)).first;
+  try {
+    MarkPoint3DChanged(id);
+  } catch (...) {
+    points3d_.erase(it);
+    throw;
+  }
+  for (const TrackElement& element : it->second.track.elements) {
+    GetImage(element.image_id).points2d[element.point2d_idx].point3d_id = id;
+  }
+  next_point3d_id_ = std::max(next_point3d_id_, id + 1);
 }
 
 void Reconstruction::BeginPoint3DChangeTracking() {
@@ -135,8 +156,8 @@ std::set<Point3DId> Reconstruction::EndPoint3DChangeTracking() {
 }
 
 void Reconstruction::MarkPoint3DChanged(Point3DId point3d_id) {
-  ++point3d_change_version_;
   if (track_point3d_changes_) changed_point3d_ids_.insert(point3d_id);
+  ++point3d_change_version_;
 }
 
 bool Reconstruction::DeleteObservation(Point3DId point3d_id,
@@ -173,7 +194,7 @@ bool Reconstruction::DeletePoint3D(Point3DId point3d_id) {
   }
 
   // 删除整点时先解除所有反向 2D-3D 关联，避免留下悬挂引用。
-  const Track track = point_it->second.track;
+  const Track& track = point_it->second.track;
   for (const TrackElement& element : track.elements) {
     if (!ExistsImage(element.image_id)) {
       continue;
@@ -194,14 +215,25 @@ void Reconstruction::RegisterImage(ImageId image_id) {
   if (!image.HasPose()) {
     throw std::invalid_argument("Registered image must have a pose.");
   }
-  image.registered = true;
   registered_image_ids_.insert(image_id);
+  image.registered = true;
 }
 
 void Reconstruction::DeregisterImage(ImageId image_id) {
   Image& image = GetImage(image_id);
-  image.registered = false;
+  for (std::size_t idx = 0; idx < image.points2d.size(); ++idx) {
+    Point2D& observation = image.points2d[idx];
+    if (!observation.HasPoint3D()) continue;
+    const Point3DId id = observation.point3d_id;
+    if (DeleteObservation(id, image_id, static_cast<Point2DIdx>(idx)) &&
+        GetPoint3D(id).track.Length() < 2) {
+      DeletePoint3D(id);
+    }
+    observation.point3d_id = kInvalidPoint3DId;
+  }
   registered_image_ids_.erase(image_id);
+  image.registered = false;
+  image.cam_from_world.reset();
 }
 
 }  // namespace colite

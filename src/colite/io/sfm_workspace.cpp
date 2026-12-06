@@ -1586,6 +1586,23 @@ void ApplyTrivialColmapFrames(const std::filesystem::path& root, bool binary,
 }
 }  // namespace
 
+namespace {
+void NormalizeColmapImagePose(Pose3& pose) {
+  const double scale = pose.q_cw.coeffs().cwiseAbs().maxCoeff();
+  if (!pose.q_cw.coeffs().allFinite() || !pose.t_cw.allFinite() ||
+      !(scale > 1e-12)) {
+    throw std::runtime_error("Invalid COLMAP image pose");
+  }
+  // Preserve already-unit rotations when exporting a cached model again.
+  if (std::abs(pose.q_cw.squaredNorm() - 1.0) <=
+      8.0 * std::numeric_limits<double>::epsilon()) {
+    return;
+  }
+  pose.q_cw.coeffs() /= scale;
+  pose.q_cw.normalize();
+}
+}  // namespace
+
 Reconstruction ReadColmapTextReconstruction(
     const std::filesystem::path& model_path,
     std::vector<ImageId>* image_ids_in_model_order) {
@@ -1627,6 +1644,7 @@ Reconstruction ReadColmapTextReconstruction(
     if (!header || image.name.empty() || !reconstruction.ExistsCamera(image.camera_id)) {
       throw std::runtime_error("Invalid COLMAP image entry: " + header_line);
     }
+    NormalizeColmapImagePose(pose);
     image.cam_from_world = pose;
     image.registered = true;
     if (image_ids_in_model_order) image_ids_in_model_order->push_back(image.id);
@@ -1637,12 +1655,13 @@ Reconstruction ReadColmapTextReconstruction(
     std::string point3d_id;
     Point2DIdx point2d_idx = 0;
     while (points >> std::ws && !points.eof()) {
-      if (!(points >> x >> y >> point3d_id)) {
+      if (!(points >> x >> y >> point3d_id) || !std::isfinite(x) ||
+          !std::isfinite(y) || point2d_idx == kInvalidPoint2DIdx) {
         throw std::runtime_error("Invalid COLMAP POINTS2D entry: " + points_line);
       }
-      image.points2d.push_back(
-          {Eigen::Vector2d(x, y), point2d_idx++,
-           ParsePoint3DId(point3d_id)});
+      // points3D tracks establish the associations after all images load.
+      ParsePoint3DId(point3d_id);
+      image.points2d.push_back({Eigen::Vector2d(x, y), point2d_idx++, kInvalidPoint3DId});
     }
     reconstruction.AddImage(std::move(image));
   }
@@ -1656,8 +1675,8 @@ Reconstruction ReadColmapTextReconstruction(
     int blue = 0;
     stream >> point.id >> point.xyz.x() >> point.xyz.y() >> point.xyz.z() >>
         red >> green >> blue >> point.reprojection_error;
-    if (!stream || red < 0 || red > 255 || green < 0 || green > 255 ||
-        blue < 0 || blue > 255) {
+    if (!stream || !point.xyz.allFinite() || !std::isfinite(point.reprojection_error) ||
+        red < 0 || red > 255 || green < 0 || green > 255 || blue < 0 || blue > 255) {
       throw std::runtime_error("Invalid COLMAP point entry: " + line);
     }
     point.color = Eigen::Matrix<std::uint8_t, 3, 1>(
@@ -1764,13 +1783,17 @@ Reconstruction ReadColmapBinaryReconstruction(
       ReadColmapValue(&images_file, &xy.x());
       ReadColmapValue(&images_file, &xy.y());
       ReadColmapValue(&images_file, &point3d_id);
+      if (!xy.allFinite()) {
+        throw std::runtime_error("Non-finite COLMAP binary image observation");
+      }
       image.points2d.push_back(
-          {xy, static_cast<Point2DIdx>(point_index), point3d_id});
+          {xy, static_cast<Point2DIdx>(point_index), kInvalidPoint3DId});
     }
     if (!reconstruction.ExistsCamera(image.camera_id)) {
       throw std::runtime_error(
           "COLMAP binary image references a missing camera");
     }
+    NormalizeColmapImagePose(pose);
     image.cam_from_world = pose;
     image.registered = true;
     if (image_ids_in_model_order) image_ids_in_model_order->push_back(image.id);
@@ -1793,6 +1816,9 @@ Reconstruction ReadColmapBinaryReconstruction(
     ReadColmapValue(&points_file, &point.color.y());
     ReadColmapValue(&points_file, &point.color.z());
     ReadColmapValue(&points_file, &point.reprojection_error);
+    if (!point.xyz.allFinite() || !std::isfinite(point.reprojection_error)) {
+      throw std::runtime_error("Non-finite COLMAP binary 3D point");
+    }
     std::uint64_t track_length = 0;
     ReadColmapValue(&points_file, &track_length);
     if (track_length > point.track.elements.max_size()) {
