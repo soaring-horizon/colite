@@ -37,8 +37,12 @@ TEST(ModelClustererTest, PartitionsCoreImagesAndAddsControlledOverlap) {
   EXPECT_GT(summary.num_overlap_assignments, 0U);
 }
 
-TEST(ModelClustererTest, KeepsIsolatedImages) {
+TEST(ModelClustererTest, KeepsImagesWithOnlyDegenerateMatchesIsolated) {
   MatchGraph graph;
+  TwoViewGeometry geometry;
+  geometry.type = TwoViewGeometry::Type::kDegenerate;
+  geometry.inlier_matches.push_back({0, 0});
+  SetVerifiedGeometry(&graph, 3, 7, geometry);
   ModelClusteringOptions options;
   options.target_cluster_size = 2;
   options.max_cluster_size = 2;

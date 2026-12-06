@@ -342,6 +342,19 @@ TEST(ReconstructionManagerTest, MergesModelsUsingVerifiedPointPairs) {
   ModelMergeOptions options;
   options.min_num_correspondences = 6;
   options.max_alignment_error_ratio = 0.01;
+  Camera& source_camera = source.GetCamera(source.GetImage(3).camera_id);
+  const double focal = source_camera.params[0];
+  source_camera.params[0] = 2.0 * focal;
+  const ModelMergeSummary rejected =
+      MergeReconstructions(graph, options, source, &target);
+  EXPECT_FALSE(rejected.success);
+  EXPECT_NE(rejected.message.find("merge tolerance"), std::string::npos);
+  EXPECT_EQ(rejected.num_added_images, 0U);
+  EXPECT_EQ(target.RegisteredImageIds().size(), 2U);
+  EXPECT_TRUE(target.GetImage(3).points2d.empty());
+  EXPECT_EQ(target.Points3D().size(), kNumPoints);
+
+  source_camera.params[0] = focal + 0.5;
   const ModelMergeSummary summary =
       MergeReconstructions(graph, options, source, &target);
 
@@ -354,6 +367,10 @@ TEST(ReconstructionManagerTest, MergesModelsUsingVerifiedPointPairs) {
     (void)point_id;
     EXPECT_EQ(point.track.Length(), 4U);
   }
+  const ModelMergeSummary already_merged =
+      MergeReconstructions(graph, options, source, &target);
+  EXPECT_FALSE(already_merged.success);
+  EXPECT_EQ(already_merged.message, "No new registered images to merge");
 }
 
 }  // namespace

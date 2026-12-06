@@ -75,7 +75,8 @@ TEST(HierarchicalMapperTest, ReconstructsOverlappingClustersAndMergesThem) {
   options.clustering.max_cluster_size = 6;
   options.clustering.overlap = 2;
   options.local_mapping.mapper.triangulation.min_triangulation_angle_deg = 0.1;
-  options.max_parallel_local_mappings = 2;
+  options.max_parallel_local_mappings = 4;
+  options.local_mapping.num_threads = 2;
   options.local_mapping.mapper.run_local_bundle_adjustment = false;
   options.local_mapping.mapper.run_local_retriangulation_filter = false;
   options.local_mapping.mapper.run_observation_filter = false;

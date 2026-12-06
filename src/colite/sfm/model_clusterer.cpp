@@ -24,7 +24,7 @@ std::vector<ImageCluster> ClusterVerifiedViewGraph(
   for (const auto& [pair, geometry] : graph.verified_geometries) {
     if (adjacency.count(pair.image_id1) == 0 ||
         adjacency.count(pair.image_id2) == 0 ||
-        geometry.inlier_matches.empty()) {
+        !geometry.HasUsableCorrespondences()) {
       continue;
     }
     adjacency[pair.image_id1].insert(pair.image_id2);

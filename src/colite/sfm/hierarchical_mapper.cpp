@@ -4,9 +4,10 @@
 #include <future>
 #include <set>
 #include <stdexcept>
-#include <thread>
 #include <utility>
 #include <vector>
+
+#include "colite/core/parallel.h"
 
 namespace colite {
 
@@ -68,14 +69,17 @@ HierarchicalMappingSummary RunHierarchicalMapping(
 
   std::vector<Reconstruction> local_models;
   const Reconstruction schema = *reconstruction;
-  const std::size_t hardware_threads =
-      std::max<std::size_t>(1, std::thread::hardware_concurrency());
-  const std::size_t requested_workers =
-      options.max_parallel_local_mappings == 0
-          ? std::min<std::size_t>(2, hardware_threads)
-          : options.max_parallel_local_mappings;
-  const std::size_t worker_count = std::min(
-      std::max<std::size_t>(1, requested_workers), summary.clusters.size());
+  const int total_threads = options.local_mapping.num_threads > 0
+                                ? options.local_mapping.num_threads
+                                : parallel::getNumThreads();
+  const parallel::ScopedNumThreads thread_budget(total_threads);
+  const std::size_t requested_workers = options.max_parallel_local_mappings == 0
+                                           ? 2
+                                           : options.max_parallel_local_mappings;
+  const std::size_t worker_count =
+      std::min({requested_workers, summary.clusters.size(),
+                static_cast<std::size_t>(total_threads)});
+  const int threads_per_worker = total_threads / static_cast<int>(worker_count);
   summary.num_parallel_local_mappings = worker_count;
   summary.local_mappings.resize(summary.clusters.size());
   for (const ImageCluster& cluster : summary.clusters) {
@@ -92,9 +96,12 @@ HierarchicalMappingSummary RunHierarchicalMapping(
     for (std::size_t cluster_idx = begin; cluster_idx < end; ++cluster_idx) {
       const ImageCluster cluster = summary.clusters[cluster_idx];
       futures.push_back(std::async(
-          std::launch::async, [&graph, &options, &schema, cluster]() {
+          std::launch::async,
+          [&graph, &options, &schema, cluster, threads_per_worker]() {
+            const parallel::ScopedNumThreads thread_budget(threads_per_worker);
             Reconstruction local = BuildLocalSchema(schema, cluster.image_ids);
             IncrementalMappingOptions local_options = options.local_mapping;
+            local_options.num_threads = threads_per_worker;
             local_options.allowed_image_ids = std::set<ImageId>(
                 cluster.image_ids.begin(), cluster.image_ids.end());
             IncrementalMappingSummary local_summary =

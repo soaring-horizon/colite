@@ -14,6 +14,9 @@ struct ModelMergeOptions {
   std::size_t min_num_correspondences = 6;
   double max_alignment_error_ratio = 0.02;
   std::size_t max_num_hypotheses = 2048;
+  // Maximum change in an added image's projected points when using the
+  // target camera calibration.
+  double max_intrinsic_projection_difference_px = 2.0;
 };
 
 struct ModelMergeSummary {
@@ -29,7 +32,8 @@ struct ModelMergeSummary {
 };
 
 // Estimate a robust Sim(3) from verified 3D-3D correspondences and merge
-// source into target. Failure is non-destructive.
+// source into target. At least one new registered image must be added.
+// Failure is non-destructive.
 ModelMergeSummary MergeReconstructions(
     const MatchGraph& graph,
     const ModelMergeOptions& options,
