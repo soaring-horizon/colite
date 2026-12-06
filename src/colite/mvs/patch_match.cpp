@@ -2859,28 +2859,32 @@ PatchMatchNormalRefinementSummary RefineNormalMapFromDepth(
         continue;
       }
 
-      const Eigen::Vector3d left = UnprojectPixel(
+      const auto left = TryUnprojectPixel(
           reference_view.camera,
           Eigen::Vector2d(static_cast<double>(col - 1),
                           static_cast<double>(row)),
           static_cast<double>(depth_map.Get(row, col - 1)));
-      const Eigen::Vector3d right = UnprojectPixel(
+      const auto right = TryUnprojectPixel(
           reference_view.camera,
           Eigen::Vector2d(static_cast<double>(col + 1),
                           static_cast<double>(row)),
           static_cast<double>(depth_map.Get(row, col + 1)));
-      const Eigen::Vector3d up = UnprojectPixel(
+      const auto up = TryUnprojectPixel(
           reference_view.camera,
           Eigen::Vector2d(static_cast<double>(col),
                           static_cast<double>(row - 1)),
           static_cast<double>(depth_map.Get(row - 1, col)));
-      const Eigen::Vector3d down = UnprojectPixel(
+      const auto down = TryUnprojectPixel(
           reference_view.camera,
           Eigen::Vector2d(static_cast<double>(col),
                           static_cast<double>(row + 1)),
           static_cast<double>(depth_map.Get(row + 1, col)));
 
-      Eigen::Vector3f refined_normal = (right - left).cross(down - up).cast<float>();
+      if (!left || !right || !up || !down) {
+        summary.num_skipped_pixels++;
+        continue;
+      }
+      Eigen::Vector3f refined_normal = (*right - *left).cross(*down - *up).cast<float>();
       if (!refined_normal.allFinite() || refined_normal.squaredNorm() <= 0.0F) {
         summary.num_skipped_pixels++;
         continue;
@@ -2951,19 +2955,14 @@ std::size_t OrientNormalMapTowardsCamera(
       if (!normal_map->IsValid(row, col)) {
         continue;
       }
-      const Eigen::Vector3d view_ray =
-          pinhole
-              ? Eigen::Vector3d(
-                    (static_cast<double>(col) - cx) / fx,
-                    (static_cast<double>(row) - cy) / fy, 1.0)
-              : UnprojectPixel(
-                    camera,
-                    Eigen::Vector2d(static_cast<double>(col),
-                                    static_cast<double>(row)),
-                    1.0);
+      const Eigen::Vector2d xy(static_cast<double>(col), static_cast<double>(row));
+      const std::optional<Eigen::Vector3d> view_ray =
+          pinhole ? std::optional<Eigen::Vector3d>(
+                        Eigen::Vector3d((xy.x() - cx) / fx, (xy.y() - cy) / fy, 1.0))
+                  : TryUnprojectPixel(camera, xy, 1.0);
       const Eigen::Vector3f normal = normal_map->Get(row, col);
-      if (view_ray.allFinite() &&
-          normal.cast<double>().dot(view_ray) > 0.0) {
+      if (view_ray && view_ray->allFinite() &&
+          normal.cast<double>().dot(*view_ray) > 0.0) {
         normal_map->Set(row, col, -normal);
         ++num_flipped;
       }
@@ -3453,7 +3452,8 @@ PatchMatchStereoResult RunPatchMatchStereoForImageDispatch(
     float depth_min,
     float depth_max,
     const PatchMatchStereoOptions& options,
-    CudaPatchMatchWorkspace* cuda_workspace) {
+    CudaPatchMatchWorkspace* cuda_workspace,
+    const std::vector<const DenseDepthMap*>* source_depth_map_ptrs = nullptr) {
   if (options.backend == PatchMatchBackend::kAuto ||
       options.backend == PatchMatchBackend::kCuda) {
     CudaPatchMatchRequest request;
@@ -3462,6 +3462,7 @@ PatchMatchStereoResult RunPatchMatchStereoForImageDispatch(
     request.reference_image = &reference_image;
     request.source_images = &source_images;
     request.source_depth_maps = source_depth_maps;
+    request.source_depth_map_ptrs = source_depth_map_ptrs;
     request.initial_maps = initial_maps;
     request.depth_min = depth_min;
     request.depth_max = depth_max;
@@ -3484,6 +3485,17 @@ PatchMatchStereoResult RunPatchMatchStereoForImageDispatch(
     }
   }
 
+  std::vector<DenseDepthMap> owned_depth_maps;
+  if (source_depth_map_ptrs != nullptr && !source_depth_map_ptrs->empty()) {
+    owned_depth_maps.reserve(source_depth_map_ptrs->size());
+    for (const auto* depth_map : *source_depth_map_ptrs) {
+      if (depth_map == nullptr) {
+        throw std::invalid_argument("PatchMatch source depth map must not be null.");
+      }
+      owned_depth_maps.push_back(*depth_map);
+    }
+    source_depth_maps = &owned_depth_maps;
+  }
   PatchMatchStereoResult cpu_result = RunPatchMatchStereoForImageImpl(
       reference_view, source_views, reference_image, source_images,
       source_depth_maps, initial_maps, depth_min, depth_max, options);
@@ -3563,29 +3575,10 @@ RunPatchMatchStereoForImageWithSourceDepthPointersAndCudaWorkspace(
     CudaPatchMatchWorkspace* cuda_workspace,
     const PatchMatchStereoOptions& options,
     const PatchMatchMaps* initial_maps) {
-  CudaPatchMatchRequest request;
-  request.reference_view = &reference_view;
-  request.source_views = &source_views;
-  request.reference_image = &reference_image;
-  request.source_images = &source_images;
-  request.source_depth_map_ptrs = &source_depth_maps;
-  request.initial_maps = initial_maps;
-  request.depth_min = depth_min;
-  request.depth_max = depth_max;
-  request.options = options;
-  request.workspace = cuda_workspace;
-  std::string unavailable_reason;
-  std::optional<PatchMatchStereoResult> result =
-      RunCudaPatchMatchStereo(request, &unavailable_reason);
-  if (!result.has_value()) {
-    throw std::runtime_error(
-        unavailable_reason.empty()
-            ? "CUDA PatchMatch backend is unavailable."
-            : unavailable_reason);
-  }
-  result->summary.requested_backend = options.backend;
-  result->summary.actual_backend = PatchMatchBackend::kCuda;
-  return std::move(*result);
+  return RunPatchMatchStereoForImageDispatch(
+      reference_view, source_views, reference_image, source_images,
+      nullptr, initial_maps, depth_min, depth_max, options, cuda_workspace,
+      &source_depth_maps);
 }
 
 void UpdatePatchMatchSelectionProbabilities(
@@ -3729,6 +3722,11 @@ void FilterPatchMatchStereoResult(
   const std::size_t height = result->depth_map.Height();
   std::vector<std::size_t> offsets(width * height + 1, 0);
   std::vector<ImageId> ids;
+  const auto invalidate = [result](std::size_t row, std::size_t col) {
+    result->depth_map.Set(row, col, 0.0F);
+    result->normal_map.Set(row, col, Eigen::Vector3f::Zero());
+    result->cost_map.Set(row, col, std::numeric_limits<float>::infinity());
+  };
   for (std::size_t row = 0; row < height; ++row) {
     for (std::size_t col = 0; col < width; ++col) {
       const std::size_t pixel = row * width + col;
@@ -3736,13 +3734,17 @@ void FilterPatchMatchStereoResult(
       if (!result->depth_map.IsValid(row, col)) continue;
       const float depth = result->depth_map.Get(row, col);
       const Eigen::Vector2f xy(col, row);
-      const Eigen::Vector3d point_camera =
-          UnprojectPixel(reference_view.camera, xy.cast<double>(), depth);
+      const auto point_camera =
+          TryUnprojectPixel(reference_view.camera, xy.cast<double>(), depth);
+      if (!point_camera) {
+        invalidate(row, col);
+        continue;
+      }
       const Eigen::Vector3d point_world =
-          world_from_reference.TransformPoint(point_camera);
+          world_from_reference.TransformPoint(*point_camera);
       Eigen::Vector3f normal = result->normal_map.Get(row, col);
       const bool valid_normal = normal.allFinite() && normal.squaredNorm() > 0;
-      if (valid_normal && normal.cast<double>().dot(point_camera) > 0) normal = -normal;
+      if (valid_normal && normal.cast<double>().dot(*point_camera) > 0) normal = -normal;
       const Eigen::Vector3d world_normal = rotation * normal.cast<double>();
       for (std::size_t source = 0; valid_normal && source < source_views.size(); ++source) {
         const Eigen::Vector3d ray = source_centers[source] - point_world;
@@ -3764,9 +3766,7 @@ void FilterPatchMatchStereoResult(
       }
       if (ids.size() - offsets[pixel] < options.min_num_consistent) {
         ids.resize(offsets[pixel]);
-        result->depth_map.Set(row, col, 0.0F);
-        result->normal_map.Set(row, col, Eigen::Vector3f::Zero());
-        result->cost_map.Set(row, col, std::numeric_limits<float>::infinity());
+        invalidate(row, col);
       }
     }
   }

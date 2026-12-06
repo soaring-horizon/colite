@@ -1184,6 +1184,35 @@ TEST(PatchMatchBackendTest, CudaBackendRunsBasicStereoWhenCompiled) {
   EXPECT_GT(result.summary.num_perturbation_passes, 0U);
 }
 
+TEST(PatchMatchBackendTest, PointerDepthsRespectCpuAndCudaCameraContracts) {
+  const MvsImage reference = MakeGradientImage(5, 5);
+  PatchMatchView distorted = MakeView(2);
+  distorted.camera.model_id = CameraModelId::kSimpleRadial;
+  distorted.camera.params = {10.0, 2.5, 2.5, 0.1};
+  DenseDepthMap depth(5, 5, 2.0F, 6.0F);
+  const std::vector<const DenseDepthMap*> source_depths{&depth};
+  PatchMatchStereoOptions options;
+  options.backend = PatchMatchBackend::kCpu;
+  options.num_iterations = 0;
+  options.cost.window_radius = 1;
+  const auto run = [&] {
+    return RunPatchMatchStereoForImageWithSourceDepthPointersAndCudaWorkspace(
+        MakeView(1), {distorted}, reference, {reference}, source_depths,
+        2.0F, 6.0F, nullptr, options, nullptr);
+  };
+  EXPECT_EQ(run().summary.actual_backend, PatchMatchBackend::kCpu);
+  if (!IsCudaPatchMatchAvailable()) return;
+  options.backend = PatchMatchBackend::kAuto;
+  EXPECT_EQ(run().summary.actual_backend, PatchMatchBackend::kCpu);
+  options.backend = PatchMatchBackend::kCuda;
+  try {
+    (void)run();
+    ADD_FAILURE() << "CUDA unexpectedly accepted distorted camera parameters";
+  } catch (const std::runtime_error& error) {
+    EXPECT_NE(std::string(error.what()).find("undistorted cameras"), std::string::npos);
+  }
+}
+
 TEST(PatchMatchBackendTest, CudaBackendMatchesCpuBilateralWeightedCost) {
   if (!IsCudaPatchMatchCompiled()) {
     GTEST_SKIP() << "CUDA PatchMatch backend is not compiled in this build.";
@@ -3091,6 +3120,19 @@ TEST(PatchMatchNormalTest, OrientsNormalsTowardsReferenceCamera) {
   EXPECT_EQ(OrientNormalMapTowardsCamera(view, &normals), 1U);
   EXPECT_FLOAT_EQ(normals.Get(2, 2).z(), -1.0F);
   EXPECT_FLOAT_EQ(normals.Get(2, 3).z(), -1.0F);
+}
+
+TEST(PatchMatchNormalTest, SkipsPixelsOutsideTheCameraProjectionDomain) {
+  PatchMatchView view = MakeView(1);
+  view.camera.model_id = CameraModelId::kFOV;
+  view.camera.params = {0.1, 0.1, 2.0, 2.0, 2.0};
+  ASSERT_FALSE(TryUnprojectPixel(view.camera, Eigen::Vector2d(0, 0), 1.0));
+  NormalMap normals(5, 5);
+  normals.Set(0, 0, Eigen::Vector3f::UnitZ());
+  normals.Set(2, 2, Eigen::Vector3f::UnitZ());
+  EXPECT_EQ(OrientNormalMapTowardsCamera(view, &normals), 1U);
+  EXPECT_EQ(normals.Get(0, 0).z(), 1.0F);
+  EXPECT_EQ(normals.Get(2, 2).z(), -1.0F);
 }
 
 TEST(CpuStereoFusionTest, PreservesRgbSourceColor) {

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -32,11 +33,15 @@ struct SourceImageAccumulator {
 };
 
 double Percentile(std::vector<double> values, double percentile) {
+  if (!std::isfinite(percentile)) {
+    throw std::invalid_argument("MVS triangulation angle percentile must be finite.");
+  }
   if (values.empty()) {
     return 0.0;
   }
   const double index =
-      percentile / 100.0 * static_cast<double>(values.size() - 1);
+      std::clamp(percentile, 0.0, 100.0) / 100.0 *
+      static_cast<double>(values.size() - 1);
   const std::size_t left_index =
       static_cast<std::size_t>(std::floor(index));
   const std::size_t right_index =

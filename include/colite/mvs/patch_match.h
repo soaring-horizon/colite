@@ -21,7 +21,7 @@ namespace colite::mvs {
 
 // Shared by standalone stages and the controller's photometric ownership key.
 inline constexpr const char* kPatchMatchImplementationVersion =
-    "patch_match_v22_projected_sparse_depth_seeds";
+    "patch_match_v23_undistorted_cuda_projection";
 
 class CudaPatchMatchWorkspace;
 

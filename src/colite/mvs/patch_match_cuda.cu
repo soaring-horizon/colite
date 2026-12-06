@@ -2983,6 +2983,23 @@ void CopyNormalizedNormalMapToBuffer(
   }
 }
 
+void CheckCudaProjection(const Camera& camera) {
+  if (!camera.VerifyParams()) {
+    throw std::invalid_argument("CUDA PatchMatch received invalid camera intrinsics.");
+  }
+  const auto& spec = GetCameraModelSpec(camera.model_id);
+  if (spec.is_fisheye ||
+      std::any_of(spec.distortion_idxs.begin(), spec.distortion_idxs.end(),
+                  [&camera](std::size_t idx) { return camera.params[idx] != 0.0; })) {
+    throw std::invalid_argument(
+        "CUDA PatchMatch requires undistorted cameras. Run image_undistorter or use the CPU backend.");
+  }
+  const auto intrinsics = camera.CalibrationMatrix().cast<float>().eval();
+  if (!intrinsics.allFinite() || intrinsics(0, 0) <= 0.0F || intrinsics(1, 1) <= 0.0F) {
+    throw std::invalid_argument("CUDA PatchMatch camera intrinsics exceed the supported precision.");
+  }
+}
+
 void ValidateRequest(const CudaPatchMatchRequest& request) {
   if (request.reference_view == nullptr || request.source_views == nullptr ||
       request.reference_image == nullptr || request.source_images == nullptr) {
@@ -3025,6 +3042,7 @@ void ValidateRequest(const CudaPatchMatchRequest& request) {
     throw std::invalid_argument(
         "CUDA PatchMatch currently supports at most 32 source images.");
   }
+  CheckCudaProjection(request.reference_view->camera);
   const std::size_t width = request.reference_image->Width();
   const std::size_t height = request.reference_image->Height();
   // Kernels use signed indices for both source planes and packed normals.
@@ -3038,6 +3056,7 @@ void ValidateRequest(const CudaPatchMatchRequest& request) {
   std::size_t max_width = 0;
   std::size_t max_height = 0;
   for (std::size_t i = 0; i < request.source_images->size(); ++i) {
+    CheckCudaProjection(request.source_views->at(i).camera);
     const auto& image = request.source_images->at(i);
     if (image.Empty()) {
       throw std::invalid_argument("CUDA PatchMatch source image is empty.");
