@@ -48,7 +48,7 @@ struct PositionPriorCost {
                                         q_xyzw[2]);
     const Eigen::Matrix<T, 3, 1> t(translation[0], translation[1],
                                    translation[2]);
-    const Eigen::Matrix<T, 3, 1> center = rotation.conjugate() * (-t);
+    const Eigen::Matrix<T, 3, 1> center = rotation.normalized().conjugate() * (-t);
     for (int idx = 0; idx < 3; ++idx) {
       residuals[idx] =
           (center[idx] - T(position_[idx])) * T(inverse_stddev_);
@@ -380,14 +380,17 @@ double MeanReprojectionError(const Reconstruction& reconstruction,
   return num_errors == 0 ? -1.0 : total_error / static_cast<double>(num_errors);
 }
 
+bool HasFinitePositionPrior(const Image& image) {
+  return image.prior_position.has_value() && image.prior_position->allFinite();
+}
+
 double MeanPositionPriorError(const Reconstruction& reconstruction,
                               std::size_t* num_priors) {
   double total_error = 0.0;
   std::size_t count = 0;
   for (const ImageId image_id : reconstruction.RegisteredImageIds()) {
     const Image& image = reconstruction.GetImage(image_id);
-    if (!image.cam_from_world.has_value() ||
-        !image.prior_position.has_value()) {
+    if (!image.cam_from_world.has_value() || !HasFinitePositionPrior(image)) {
       continue;
     }
     total_error +=
@@ -588,7 +591,7 @@ GlobalBundleAdjustmentSummary AdjustGlobalBundle(
     }
     for (const auto& [image_id, block] : pose_blocks) {
       const Image& image = reconstruction->GetImage(image_id);
-      if (!image.prior_position.has_value()) continue;
+      if (!HasFinitePositionPrior(image)) continue;
       ceres::LossFunction* loss =
           options.position_prior_loss_scale > 0.0
               ? new ceres::HuberLoss(options.position_prior_loss_scale /

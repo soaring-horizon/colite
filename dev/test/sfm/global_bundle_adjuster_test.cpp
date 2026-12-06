@@ -8,6 +8,7 @@
 #include <gtest/gtest.h>
 
 #include "colite/core/geometry.h"
+#include "colite/sfm/ceres_manifold_compat.h"
 
 namespace colite {
 namespace {
@@ -506,12 +507,23 @@ TEST(GlobalBundleAdjusterTest, SupportsEveryRegisteredCameraModel) {
   }
 }
 
+TEST(GlobalBundleAdjusterTest, ValidatesFixedCeresParameterIndices) {
+  double pose[7] = {0, 0, 0, 1, 0, 0, 0};
+  ceres::Problem problem;
+  EXPECT_THROW(ceres_compat::AddRigidPoseParameterBlock(&problem, pose, true, {-1}),
+               std::invalid_argument);
+  EXPECT_THROW(ceres_compat::AddRigidPoseParameterBlock(&problem, pose, false, {1, 1}),
+               std::invalid_argument);
+  EXPECT_FALSE(problem.HasParameterBlock(pose));
+  EXPECT_NO_THROW(ceres_compat::AddRigidPoseParameterBlock(&problem, pose, true, {2, 0, 1}));
+}
+
 TEST(GlobalBundleAdjusterTest, PositionPriorsAnchorSimilarityGauge) {
   const Camera camera = MakeCamera();
   const std::vector<Eigen::Vector3d> points = MakeScenePoints();
   const std::vector<Eigen::Vector3d> centers = {
       {0.0, 0.0, 0.0}, {1.0, 0.0, 0.0},
-      {0.35, 0.15, 0.0}, {0.75, -0.2, 0.0}};
+      {0.35, 0.15, 0.0}, {0.75, -0.2, 0.0}, {0.2, 1.0, 0.1}};
   const Eigen::Vector3d offset(8.0, -5.0, 3.0);
   Reconstruction reconstruction;
   reconstruction.AddCamera(camera);
@@ -519,6 +531,9 @@ TEST(GlobalBundleAdjusterTest, PositionPriorsAnchorSimilarityGauge) {
     const Pose3 true_pose = CameraAt(centers[idx]);
     Image image = MakeRegisteredImage(idx + 1, CameraAt(centers[idx] + offset));
     image.prior_position = centers[idx];
+    if (idx + 1 == centers.size()) {
+      image.prior_position->x() = std::numeric_limits<double>::quiet_NaN();
+    }
     AddImageObservations(camera, true_pose, &image, points);
     reconstruction.AddImage(std::move(image));
   }
@@ -541,7 +556,7 @@ TEST(GlobalBundleAdjusterTest, PositionPriorsAnchorSimilarityGauge) {
       AdjustGlobalBundle(options, &reconstruction);
 
   ASSERT_TRUE(summary.success);
-  EXPECT_EQ(summary.num_position_priors, centers.size());
+  EXPECT_EQ(summary.num_position_priors, centers.size() - 1);
   EXPECT_GT(summary.initial_mean_position_error, 5.0);
   EXPECT_LT(summary.final_mean_position_error,
             summary.initial_mean_position_error * 0.05);
