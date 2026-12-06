@@ -195,6 +195,29 @@ TEST_F(StageContractTest, MissingOrTruncatedDirectoryMemberInvalidatesResume) {
   EXPECT_EQ(std::filesystem::file_size(maps / "nested/b.bin"), 7);
 }
 
+TEST_F(StageContractTest, PreservesTheRunnerErrorWhenManifestCannotBeWritten) {
+  Write(root / ".colite", "regular file");
+  const StageSpec spec{"failure", root, {}, {}, {}};
+  std::ostringstream out, err;
+  try {
+    (void)RunStage(spec, {}, []() -> int { throw std::runtime_error("runner failure"); }, out, err);
+    ADD_FAILURE() << "Expected the runner exception";
+  } catch (const std::runtime_error& error) {
+    EXPECT_STREQ(error.what(), "runner failure");
+  }
+  EXPECT_EQ(RunStage(spec, {}, [] { return 7; }, out, err), 7);
+}
+
+TEST_F(StageContractTest, EscapesControlCharactersInManifestPaths) {
+  const StageSpec spec{"failure", root, {}, {root / "unused\trow.ply"}, {}};
+  std::ostringstream out, err;
+  ASSERT_EQ(RunStage(spec, {}, [] { return 1; }, out, err), 1);
+  std::ifstream file(root / ".colite/stages/failure.json");
+  const std::string json{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+  EXPECT_NE(json.find("unused\\u0009row.ply"), std::string::npos);
+  EXPECT_EQ(json.find('\t'), std::string::npos);
+}
+
 TEST_F(StageContractTest, DoesNotCacheSuccessfulExitWithMissingOutputs) {
   const StageSpec spec{"stereo", root, {}, {root / "missing.bin"}, {"stereo"}};
   std::ostringstream out, err;
