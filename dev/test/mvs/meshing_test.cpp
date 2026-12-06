@@ -12,6 +12,9 @@
 #include <set>
 
 #include "colite/core/parallel.h"
+#if defined(COLITE_ENABLE_DELAUNAY_MESHING)
+#include "colite/mvs/min_st_graph_cut.h"
+#endif
 
 namespace colite::mvs {
 namespace {
@@ -178,6 +181,35 @@ TEST(DelaunayMeshingTest, RejectsMismatchedVisibility) {
   } else {
     EXPECT_THROW(DelaunayMeshing({}, points, {}, {}), std::runtime_error);
   }
+}
+
+#if defined(COLITE_ENABLE_DELAUNAY_MESHING)
+TEST(DelaunayMeshingTest, GraphCutRejectsNonFiniteCapacities) {
+  MinSTGraphCut<float> graph(2);
+  EXPECT_THROW(graph.AddNode(0, std::numeric_limits<float>::quiet_NaN(), 1.0F),
+               std::invalid_argument);
+  EXPECT_THROW(graph.AddEdge(0, 1, 0.0F, std::numeric_limits<float>::infinity()),
+               std::invalid_argument);
+  graph.AddNode(0, 2.0F, 1.0F);
+  EXPECT_EQ(graph.Compute(), 1.0F);
+}
+#endif
+
+TEST(DelaunayMeshingTest, HandlesNearlyCoplanarTetrahedronWithShapePrior) {
+  if (!IsDelaunayMeshingAvailable()) {
+    GTEST_SKIP() << "CGAL Delaunay meshing is disabled in this build.";
+  }
+  std::vector<FusedPoint> points(4);
+  points[0].xyz = Eigen::Vector3d(0, 0, 0);
+  points[1].xyz = Eigen::Vector3d(1, 0, 0);
+  points[2].xyz = Eigen::Vector3d(0, 1, 0);
+  points[3].xyz = Eigen::Vector3d(0.25, 0.25, 1e-20);
+  PatchMatchView view;
+  view.cam_from_world.t_cw = Eigen::Vector3d(0, 0, 2);
+  DelaunayMeshingOptions options;
+  options.max_proj_dist = 0.0;
+  options.quality_regularization = 1.0;
+  EXPECT_NO_THROW(DelaunayMeshing(options, points, {{}, {}, {}, {}}, {view}));
 }
 
 TEST(DelaunayMeshingTest, ReconstructsSyntheticVisibleSphere) {

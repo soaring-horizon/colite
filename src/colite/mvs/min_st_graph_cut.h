@@ -2,6 +2,7 @@
 
 #include <boost/graph/adjacency_list.hpp>
 #include <boost/graph/boykov_kolmogorov_max_flow.hpp>
+#include <cmath>
 #include <cstddef>
 #include <stdexcept>
 #include <vector>
@@ -78,8 +79,8 @@ class MinSTGraphCut {
   }
 
   static void CheckCapacity(Value capacity) {
-    if (capacity < Value{}) {
-      throw std::invalid_argument("Graph-cut capacity must be non-negative.");
+    if (!std::isfinite(capacity) || capacity < Value{}) {
+      throw std::invalid_argument("Graph-cut capacity must be finite and non-negative.");
     }
   }
 

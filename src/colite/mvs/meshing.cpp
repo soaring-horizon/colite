@@ -491,22 +491,30 @@ double FacetCellCosine(const Delaunay& triangulation,
     return 1.0;
   }
   const Kernel::Triangle_3 triangle = triangulation.triangle(facet);
-  const Kernel::Vector_3 normal =
-      CGAL::cross_product(triangle[1] - triangle[0], triangle[2] - triangle[0]);
-  const double normal_squared = normal.squared_length();
-  if (normal_squared == 0.0) {
-    return 0.5;
-  }
-  const Kernel::Vector_3 cotangent = facet.first->circumcenter() - triangle[0];
-  const double cotangent_squared = cotangent.squared_length();
-  if (cotangent_squared == 0.0) {
-    return 0.5;
-  }
-  // Keep the orientation sign: the Labatut shape prior and COLMAP 4.0 use
-  // the signed facet/cell angle. Taking the absolute value makes obtuse and
-  // acute configurations indistinguishable and changes graph-cut capacities.
-  return (normal * cotangent) /
-         std::sqrt(normal_squared * cotangent_squared);
+  const Eigen::Vector3d origin = FromCgal(triangle[0]);
+  Eigen::Vector3d u = FromCgal(triangle[1]) - origin;
+  Eigen::Vector3d v = FromCgal(triangle[2]) - origin;
+  Eigen::Vector3d w = FromCgal(facet.first->vertex(facet.second)->point()) - origin;
+  const double scale = std::max({u.cwiseAbs().maxCoeff(), v.cwiseAbs().maxCoeff(),
+                                 w.cwiseAbs().maxCoeff()});
+  if (!(scale > 0.0) || !std::isfinite(scale)) return 0.5;
+  u /= scale;
+  v /= scale;
+  w /= scale;
+  const Eigen::Vector3d normal = u.cross(v);
+  const double determinant = normal.dot(w);
+  if (determinant == 0.0) return 0.5;
+
+  // The circumcenter is numerator / (2 * determinant). Its direction only
+  // needs the sign of the determinant, even for a nearly flat tetrahedron.
+  const Eigen::Vector3d numerator = u.squaredNorm() * v.cross(w) +
+      v.squaredNorm() * w.cross(u) + w.squaredNorm() * normal;
+  const double normal_length = normal.stableNorm();
+  const double numerator_length = numerator.stableNorm();
+  if (normal_length == 0.0 || numerator_length == 0.0) return 0.5;
+  const double cosine = std::copysign(1.0, determinant) *
+      (normal / normal_length).dot(numerator / numerator_length);
+  return std::isfinite(cosine) ? std::clamp(cosine, -1.0, 1.0) : 0.5;
 }
 
 struct CellData {
@@ -653,10 +661,11 @@ DenseTriangleMesh DelaunayMeshing(
       if (data.index < mirror_data.index) {
         continue;
       }
-      const float regularization = static_cast<float>(
-          options.quality_regularization *
-          (1.0 - std::min(FacetCellCosine(triangulation, facet),
-                          FacetCellCosine(triangulation, mirror))));
+      const float regularization = options.quality_regularization == 0.0
+          ? 0.0F
+          : static_cast<float>(options.quality_regularization *
+                (1.0 - std::min(FacetCellCosine(triangulation, facet),
+                                FacetCellCosine(triangulation, mirror))));
       graph.AddEdge(data.index, mirror_data.index,
                     data.edge_weights[side] + regularization,
                     mirror_data.edge_weights[mirror.second] + regularization);
