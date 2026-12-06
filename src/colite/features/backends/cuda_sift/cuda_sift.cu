@@ -137,6 +137,7 @@ CudaSiftResult RunPipeline(const CudaSiftConfig& config,
     if (image == nullptr || width <= 0 || height <= 0) {
         throw std::invalid_argument("CUDA SIFT input image must be non-null with positive dimensions");
     }
+    CheckSiftPyramidExtent(width, height, config.octaveLayers, config.firstOctave < 0);
     CheckCuda(cudaSetDevice(device), "cudaSetDevice");
     CheckCuda(PrepareDeviceMemoryPool(device), "PrepareDeviceMemoryPool");
     const auto endToEndStart = Clock::now();

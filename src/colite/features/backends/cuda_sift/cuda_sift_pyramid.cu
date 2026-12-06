@@ -92,28 +92,28 @@ __global__ void GaussianHorizontalKernel(const float* source,
     const int radius = kernel.radius;
     extern __shared__ float tile[];
     const int tileStart = static_cast<int>(blockIdx.x * blockDim.x);
-    const int y = static_cast<int>(blockIdx.y);
     const int tileElements = static_cast<int>(blockDim.x) + 2 * radius;
-    const float* row = source + static_cast<size_t>(y) * width;
-
-    for (int local = static_cast<int>(threadIdx.x);
-         local < tileElements;
-         local += static_cast<int>(blockDim.x)) {
-        const int sourceX = BorderIndex<Traits>(tileStart + local - radius, width);
-        tile[local] = row[sourceX];
-    }
-    __syncthreads();
-
     const int x = tileStart + static_cast<int>(threadIdx.x);
-    if (x >= width || y >= height) return;
-    float sum = 0.0f;
-    for (int k = -radius; k <= radius; ++k) {
-        sum += tile[static_cast<int>(threadIdx.x) + k + radius] *
-               kernel.coefficients[k + radius];
+    for (int y = static_cast<int>(blockIdx.y); y < height; y += static_cast<int>(gridDim.y)) {
+        const float* row = source + static_cast<size_t>(y) * width;
+        for (int local = static_cast<int>(threadIdx.x);
+             local < tileElements; local += static_cast<int>(blockDim.x)) {
+            const int sourceX = BorderIndex<Traits>(tileStart + local - radius, width);
+            tile[local] = row[sourceX];
+        }
+        __syncthreads();
+        if (x < width) {
+            float sum = 0.0f;
+            for (int k = -radius; k <= radius; ++k) {
+                sum += tile[static_cast<int>(threadIdx.x) + k + radius] *
+                       kernel.coefficients[k + radius];
+            }
+            const size_t index = static_cast<size_t>(y) * width + x;
+            output[index] = sum;
+            if (dogOutput != nullptr) dogOutput[index] = sum - dogBase[index];
+        }
+        if (y + static_cast<int>(gridDim.y) < height) __syncthreads();
     }
-    const size_t index = static_cast<size_t>(y) * width + x;
-    output[index] = sum;
-    if (dogOutput != nullptr) dogOutput[index] = sum - dogBase[index];
 }
 
 template <typename Traits>
@@ -297,7 +297,7 @@ void GaussianBlur(float* output,
 
     const dim3 horizontalBlock(256, 1);
     const dim3 horizontalGrid((width + horizontalBlock.x - 1) / horizontalBlock.x,
-                              height);
+                              std::min(height, kMaxSiftGridRows));
     const size_t horizontalShared =
         (static_cast<size_t>(horizontalBlock.x) + 2 * radius) * sizeof(float);
     const dim3 verticalBlock(32, 8);
@@ -333,6 +333,7 @@ PyramidSnapshot BuildFirstOctave(const Input* image,
         throw std::invalid_argument("Invalid CUDA SIFT first-octave parameters");
     }
 
+    CheckSiftPyramidExtent(width, height, octaveLayers, true);
     PyramidSnapshot snapshot;
     snapshot.width = width * 2;
     snapshot.height = height * 2;

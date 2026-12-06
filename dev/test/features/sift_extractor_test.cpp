@@ -258,6 +258,17 @@ TEST(SiftExtractorTest, ExtractsFeaturesWithAllBackends) {
   }
 }
 
+TEST(SiftExtractorTest, CudaSiftProcessesTallPyramidRowsAcrossGridLimit) {
+  if (!IsCudaSiftAvailable()) GTEST_SKIP();
+  SiftExtractionOptions options;
+  options.backend = SiftBackend::kCudaSift;
+  options.num_octaves = 1;
+  options.max_image_size = 0;
+  options.upsample_first_octave = true;
+  const cv::Mat photo(32769, 16, CV_8UC1, cv::Scalar(127));
+  EXPECT_TRUE(ExtractSiftFeatures(photo, options).keypoints.empty());
+}
+
 TEST(SiftExtractorTest, AutomaticSiftUsesSelectedCudaDeviceCapability) {
   constexpr int unavailable = std::numeric_limits<int>::max();
   EXPECT_FALSE(IsCudaSiftAvailable(unavailable));

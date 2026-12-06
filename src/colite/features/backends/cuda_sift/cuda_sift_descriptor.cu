@@ -127,11 +127,10 @@ __device__ void InitializeDescriptorGeometry(
         const float angleRadians = geometry.orientation * kPi / 180.0f;
         geometry.cosine = cosf(angleRadians) / geometry.spatialScale;
         geometry.sine = sinf(angleRadians) / geometry.spatialScale;
-        geometry.radius = static_cast<int>(lroundf(
-            geometry.spatialScale * 1.4142135623730951f *
-            (kSpatialBins + 1) * 0.5f));
-        geometry.radius = min(geometry.radius, static_cast<int>(sqrtf(
-            static_cast<float>(width * width + height * height))));
+        const float radius = geometry.spatialScale * 1.4142135623730951f *
+                             (kSpatialBins + 1) * 0.5f;
+        const float limit = floorf(hypotf(static_cast<float>(width), static_cast<float>(height)));
+        geometry.radius = static_cast<int>(lroundf(fminf(fmaxf(0.0f, radius), limit)));
     } else {
         geometry.centerX = static_cast<int>(geometry.x + 0.5f);
         geometry.centerY = static_cast<int>(geometry.y + 0.5f);

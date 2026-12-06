@@ -1,4 +1,5 @@
 #include "colite/matching/descriptor_matcher.h"
+#include "colite/matching/descriptor_matcher_cuda.h"
 
 #include <algorithm>
 #include <initializer_list>
@@ -286,6 +287,27 @@ TEST(DescriptorMatcherTest, RejectsEqualBestAndSecondBestByRatio) {
   options.mutual_check = false;
 
   EXPECT_TRUE(MatchDescriptors(descriptors1, descriptors2, options).empty());
+}
+
+TEST(DescriptorMatcherTest, CudaGuidedSearchVisitsRowsBeyondOneGrid) {
+  if (!cuda_matcher::IsAvailable()) GTEST_SKIP();
+  constexpr int query_rows = 65537;
+  constexpr int dimensions = 128;
+  std::vector<std::uint8_t> query(query_rows * dimensions, 25);
+  std::vector<std::uint8_t> train(dimensions * 2, 0);
+  std::fill_n(train.begin(), dimensions, 25);
+  const std::vector<float> query_xy(query_rows * 2, 12.0F);
+  const float train_xy[] = {12.0F, 12.0F, 14.0F, 12.0F};
+  const auto query_buffer = cuda_matcher::CreateBuffer(query.data(), query_rows, dimensions,
+                                                       query_xy.data());
+  const auto train_buffer = cuda_matcher::CreateBuffer(train.data(), 2, dimensions, train_xy);
+  const double fundamental[] = {0, 0, 0, 0, 0, -1, 0, 1, 0};
+  const auto result = cuda_matcher::FindBestMatchesGuidedFundamental(
+      *query_buffer, *train_buffer, fundamental, 0.1);
+  ASSERT_EQ(result.forward.size(), static_cast<std::size_t>(query_rows));
+  EXPECT_EQ(result.forward.front().index, 0);
+  EXPECT_EQ(result.forward.back().index, 0);
+  EXPECT_EQ(result.forward.back().best_dot, dimensions * 25 * 25);
 }
 
 TEST(DescriptorMatcherTest, GuidedSearchRecoversMatchBehindOffEpipolarDistractor) {

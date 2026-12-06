@@ -964,9 +964,11 @@ void calcSIFTDescriptor(const Image &img, float x, float y,
     float exp_scale = -1.f / (d * d * 0.5f);
     float hist_width = SIFT_DESCR_SCL_FCTR * scl;
     const float halfDescr = d * 0.5f - 0.5f;
-    int radius = (int)std::lround(hist_width * 1.4142135623730951f * (d + 1) * 0.5f);
+    const float window = hist_width * 1.4142135623730951f * (d + 1) * 0.5f;
     int w = img.width, h_img = img.height;
-    radius = std::min(radius, (int)std::sqrt((float)(w*w + h_img*h_img)));
+    const double limit = std::min(static_cast<double>(INT_MAX / 3),
+                                  std::floor(std::hypot(static_cast<double>(w), h_img)));
+    const int radius = static_cast<int>(std::lround(std::fmax(0.0, std::fmin(window, limit))));
 
     cos_t /= hist_width;
     sin_t /= hist_width;

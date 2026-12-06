@@ -4,6 +4,8 @@
 
 #include <cuda_runtime_api.h>
 
+#include <climits>
+#include <stdexcept>
 #include <vector>
 
 namespace colite::features::cuda::detail {
@@ -13,6 +15,30 @@ namespace colite::features::cuda::detail {
 cudaError_t cudaMalloc(void** pointer, size_t bytes) noexcept;
 cudaError_t cudaFree(void* pointer) noexcept;
 cudaError_t PrepareDeviceMemoryPool(int device) noexcept;
+
+inline constexpr int kMaxSiftGridRows = 65535;
+
+// CUB scans and compacted candidate indices use signed 32-bit counts.
+// Leave room for rounding up the last block and for the extra pyramid layers.
+inline int CheckedExtremaPositions(int width, int height, int octave_layers) {
+    constexpr int kMaxPositions = INT_MAX - 255;
+    if (width <= 0 || height <= 0 || octave_layers <= 0 ||
+        octave_layers > INT_MAX - 3 || height > kMaxPositions / width ||
+        octave_layers > kMaxPositions / (width * height)) {
+        throw std::length_error("CUDA SIFT scale space exceeds the supported index range");
+    }
+    return width * height * octave_layers;
+}
+
+inline void CheckSiftPyramidExtent(int width, int height,
+                                   int octave_layers, bool upsample) {
+    const int scale = upsample ? 2 : 1;
+    if (width > (INT_MAX - 255) / scale ||
+        height > kMaxSiftGridRows * 8 / scale) {
+        throw std::length_error("CUDA SIFT pyramid dimensions exceed the supported grid range");
+    }
+    CheckedExtremaPositions(width * scale, height * scale, octave_layers);
+}
 
 struct OpenCvModeTraits {
     static constexpr CudaSiftMode mode = CudaSiftMode::OpenCV;
