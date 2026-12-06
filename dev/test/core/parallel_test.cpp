@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <future>
 #include <thread>
 #include <vector>
 
@@ -32,6 +33,33 @@ TEST(ParallelRuntimeTest, PreservesThreadConfigurationAndCompletesWork) {
       ASSERT_EQ(values[static_cast<std::size_t>(i)], i + iteration);
     }
   }
+}
+
+TEST(ParallelRuntimeTest, ScopedBudgetsFollowWorkAndRestoreTheCaller) {
+  const parallel::ScopedNumThreads caller(1);
+  std::promise<void> start;
+  const auto ready = start.get_future().share();
+  const auto run = [ready](int requested) {
+    const parallel::ScopedNumThreads budget(requested);
+    ready.wait();
+    std::atomic<bool> matches{true};
+    parallel::parallel_for_(parallel::Range(0, 2048), [&](const parallel::Range&) {
+      if (parallel::getNumThreads() != requested) matches.store(false);
+    });
+    return matches.load() && parallel::getNumThreads() == requested;
+  };
+  auto first = std::async(std::launch::async, run, 2);
+  auto second = std::async(std::launch::async, run, 3);
+  start.set_value();
+  EXPECT_TRUE(first.get());
+  EXPECT_TRUE(second.get());
+  EXPECT_EQ(parallel::getNumThreads(), 1);
+  {
+    const parallel::ScopedNumThreads automatic(0);
+    EXPECT_EQ(parallel::getNumThreads(),
+              static_cast<int>(std::max(1U, std::thread::hardware_concurrency())));
+  }
+  EXPECT_EQ(parallel::getNumThreads(), 1);
 }
 
 TEST(ParallelRuntimeTest, SupportsIndependentPerRangeAllocations) {

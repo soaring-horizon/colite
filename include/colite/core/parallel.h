@@ -51,6 +51,19 @@ void setNumThreads(int n);
 
 int getNumThreads();
 
+// Overrides the Colite thread budget for this caller and its scheduled work.
+// Non-positive requests use the detected hardware concurrency.
+class ScopedNumThreads {
+public:
+    explicit ScopedNumThreads(int threads);
+    ~ScopedNumThreads();
+    ScopedNumThreads(const ScopedNumThreads&) = delete;
+    ScopedNumThreads& operator=(const ScopedNumThreads&) = delete;
+
+private:
+    int previous_;
+};
+
 int getThreadIndex();
 
 } // namespace parallel

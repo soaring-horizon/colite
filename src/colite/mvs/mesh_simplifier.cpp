@@ -353,11 +353,7 @@ DenseTriangleMesh SimplifyMesh(const DenseTriangleMesh& mesh,
   }
   // A no-op ratio preserves vertex attributes and unreferenced vertices too.
   if (options.target_face_ratio == 1.0) return mesh;
-  struct ThreadBudget {
-    int previous = parallel::getNumThreads();
-    explicit ThreadBudget(int count) { parallel::setNumThreads(count); }
-    ~ThreadBudget() { parallel::setNumThreads(previous); }
-  } budget(options.num_threads);
+  const parallel::ScopedNumThreads budget(options.num_threads);
 
   std::vector<VertexState> vertices(mesh.vertices.size());
   for (std::size_t i = 0; i < mesh.vertices.size(); ++i) {

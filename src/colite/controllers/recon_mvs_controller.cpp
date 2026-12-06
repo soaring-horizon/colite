@@ -3117,19 +3117,22 @@ int ReconMvsController::Run(std::ostream& out) const {
       cli_options.patch_match_geometric_refinement_iterations == 0) {
     cli_options.patch_match_geometric_refinement_iterations = cli_options.patch_match_iterations;
   }
+  if (cli_options.num_threads == 0) {
+    cli_options.num_threads = std::max(1U, std::thread::hardware_concurrency());
+  }
+  // OpenCV exposes a process-wide setting. Keep nested phase budgets while
+  // serializing MVS calls that would otherwise change or restore it in parallel.
+  static std::recursive_mutex opencv_thread_mutex;
   struct ThreadScope {
-    int previous = parallel::getNumThreads();
+    std::lock_guard<std::recursive_mutex> lock{opencv_thread_mutex};
     int previous_cv = cv::getNumThreads();
-    explicit ThreadScope(std::size_t requested) {
-      const int count = static_cast<int>(std::min<std::size_t>(
-          requested, std::numeric_limits<int>::max()));
-      parallel::setNumThreads(count);
-      cv::setNumThreads(count);
+    parallel::ScopedNumThreads budget;
+    explicit ThreadScope(std::size_t requested)
+        : budget(static_cast<int>(std::min<std::size_t>(
+              requested, std::numeric_limits<int>::max()))) {
+      cv::setNumThreads(parallel::getNumThreads());
     }
-    ~ThreadScope() {
-      parallel::setNumThreads(previous);
-      cv::setNumThreads(previous_cv);
-    }
+    ~ThreadScope() { cv::setNumThreads(previous_cv); }
   } thread_scope(cli_options.num_threads);
   const auto phase_options = [&](int threads, int max_size) {
     ReconMvsControllerOptions phase = cli_options;

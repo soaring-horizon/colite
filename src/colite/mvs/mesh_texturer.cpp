@@ -1072,11 +1072,7 @@ TexturedTriangleMesh TextureMesh(const DenseTriangleMesh& mesh,
   if (views.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
     throw std::invalid_argument("Too many texture views");
   }
-  struct ThreadBudget {
-    int previous = parallel::getNumThreads();
-    explicit ThreadBudget(int count) { parallel::setNumThreads(count); }
-    ~ThreadBudget() { parallel::setNumThreads(previous); }
-  } budget(options.num_threads);
+  const parallel::ScopedNumThreads budget(options.num_threads);
   for (const Eigen::Vector3i& face : mesh.triangles) {
     if (face.minCoeff() < 0 ||
         face.maxCoeff() >= static_cast<int>(mesh.vertices.size()) ||

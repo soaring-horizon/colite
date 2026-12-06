@@ -88,24 +88,6 @@ void ReconSfmController::MatchAllImagePairs(
 }
 
 namespace {
-class ScopedParallelThreads {
- public:
-  explicit ScopedParallelThreads(const int num_threads)
-      : previous_num_threads_(parallel::getNumThreads()) {
-    parallel::setNumThreads(num_threads);
-  }
-
-  ~ScopedParallelThreads() {
-    parallel::setNumThreads(previous_num_threads_);
-  }
-
-  ScopedParallelThreads(const ScopedParallelThreads&) = delete;
-  ScopedParallelThreads& operator=(const ScopedParallelThreads&) = delete;
-
- private:
-  int previous_num_threads_;
-};
-
 std::optional<Eigen::Vector3d> SampleRgbBilinear(const cv::Mat& image_bgr,
                                                   double x,
                                                   double y) {
@@ -949,14 +931,15 @@ std::vector<FeatureSet> ExtractFeaturesForImages(
   const SiftBackend resolved_backend = ResolveSiftBackend(options.feature_backend);
 #if defined(COLITE_ENABLE_SIFT_PARALLEL)
   // CPU 优化实现已在尺度层、行带和描述子阶段并行，外层单图调度避免嵌套并行。
-  const ScopedParallelThreads feature_thread_scope(
-      options.feature_extractor_type != FeatureExtractorType::kSift ||
-              resolved_backend == SiftBackend::kCudaSift ||
-              resolved_backend == SiftBackend::kCudaVlSift
-          ? 1
-          : num_threads);
+  const int inner_threads =
+      options.feature_extractor_type == FeatureExtractorType::kSift &&
+              resolved_backend != SiftBackend::kCudaSift &&
+              resolved_backend != SiftBackend::kCudaVlSift
+          ? num_threads
+          : 1;
   num_threads = 1;
 #else
+  const int inner_threads = 1;
   if (options.feature_extractor_type != FeatureExtractorType::kSift ||
       resolved_backend == SiftBackend::kCudaSift ||
       resolved_backend == SiftBackend::kCudaVlSift) {
@@ -972,6 +955,7 @@ std::vector<FeatureSet> ExtractFeaturesForImages(
   std::mutex exception_mutex;
 
   const auto worker = [&]() {
+    const parallel::ScopedNumThreads thread_budget(inner_threads);
     const ScopedAlikedThreadCache inference_cache_scope;
     while (true) {
       {
@@ -1309,7 +1293,7 @@ int ReconSfmController::Run(std::ostream& out) const {
   }
 
   const int cpu_threads = controllers::EffectiveFeatureExtractionThreads(options.matching_execution.num_threads);
-  const ScopedParallelThreads run_thread_scope(cpu_threads);
+  const parallel::ScopedNumThreads run_thread_scope(cpu_threads);
   const auto total_start = std::chrono::steady_clock::now();
 
   SfmCameraSetupOptions camera_options;
@@ -1450,7 +1434,6 @@ int ReconSfmController::Run(std::ostream& out) const {
   out << "Feature cache hit: " << (feature_cache_hit ? 1 : 0) << "\n";
 
   DescriptorMatchingOptions matching_options;
-  parallel::setNumThreads(controllers::EffectiveFeatureExtractionThreads(options.matching_execution.num_threads));
   matching_options.backend = options.matcher_backend;
   matching_options.matcher_type = options.matcher_type;
   matching_options.max_ratio = options.max_ratio;
@@ -1633,7 +1616,7 @@ int ReconSfmController::Run(std::ostream& out) const {
   mapping_options.registration_retry_max_reprojection_error_px =
       options.registration_retry_max_reprojection_error_px;
   ApplySfmMapperOptions(options.mapper_options, &mapping_options);
-  ScopedParallelThreads mapper_threads(mapping_options.num_threads <= 0 ? -1 : mapping_options.num_threads);
+  const parallel::ScopedNumThreads mapper_threads(mapping_options.num_threads);
   LOG(INFO) << "Mapper CPU threads=" << parallel::getNumThreads();
   RecoverMatchGraphRelativePoses(cameras_by_image, &graph);
   const auto mapping_start = std::chrono::steady_clock::now();

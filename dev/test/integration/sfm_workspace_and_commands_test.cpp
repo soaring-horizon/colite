@@ -2116,6 +2116,8 @@ TEST(SfmCommandExeTest, FeatureExtractorUsesExifFocalPriorByDefault) {
 
   std::ostringstream out;
   std::ostringstream err;
+  const int previous_threads = parallel::getNumThreads();
+  parallel::setNumThreads(3);
   const int exit_code = exe::RunFeatureExtractor(
       {"feature_extractor",
        "--image_path",
@@ -2129,6 +2131,9 @@ TEST(SfmCommandExeTest, FeatureExtractorUsesExifFocalPriorByDefault) {
       out,
       err);
 
+  const int threads_after_extraction = parallel::getNumThreads();
+  parallel::setNumThreads(previous_threads);
+  EXPECT_EQ(threads_after_extraction, 3);
   EXPECT_EQ(exit_code, 0) << err.str();
   const std::vector<Camera> cameras = ReadWorkspaceCameras(workspace);
   ASSERT_EQ(cameras.size(), 1U);

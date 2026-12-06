@@ -223,13 +223,15 @@ FeatureExtractorControllerSummary FeatureExtractorController::Run() const {
   aliked_options.gpu_index = std::max(0, options_.execution.gpu_index);
 #if defined(COLITE_ENABLE_SIFT_PARALLEL)
   // SIFT 内部固定线程池按连续图像区域切分；外层保持单图，避免两层并行争抢核心。
-  parallel::setNumThreads(options_.extractor_type != FeatureExtractorType::kSift ||
-                                  resolved_backend == SiftBackend::kCudaSift ||
-                                  resolved_backend == SiftBackend::kCudaVlSift
-                              ? 1
-                              : num_threads);
+  const int inner_threads =
+      options_.extractor_type == FeatureExtractorType::kSift &&
+              resolved_backend != SiftBackend::kCudaSift &&
+              resolved_backend != SiftBackend::kCudaVlSift
+          ? num_threads
+          : 1;
   num_threads = 1;
 #else
+  const int inner_threads = 1;
   if (options_.extractor_type != FeatureExtractorType::kSift ||
       resolved_backend == SiftBackend::kCudaSift ||
       resolved_backend == SiftBackend::kCudaVlSift) {
@@ -249,6 +251,7 @@ FeatureExtractorControllerSummary FeatureExtractorController::Run() const {
   ReportProgress("feature_extraction", 0, image_paths.size());
 
   const auto worker = [&]() {
+    const parallel::ScopedNumThreads thread_budget(inner_threads);
     const ScopedAlikedThreadCache inference_cache_scope;
     while (true) {
       const std::optional<std::size_t> job_idx = jobs.Pop();

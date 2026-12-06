@@ -41,6 +41,7 @@ static int numThreadsMax = omp_get_max_threads();
 namespace parallel {
 
 thread_local int currentThreadIndex = 0;
+static thread_local int scoped_num_threads = 0;
 
 /* ================================   Range  ================================ */
 
@@ -57,7 +58,7 @@ int Range::size() const
 
 bool Range::empty() const
 {
-    return start == end;
+    return start >= end;
 }
 
 
@@ -168,7 +169,9 @@ public:
 
 /* ================================   parallel_for_  ================================ */
 
-int numThreads = -1;
+#if defined USE_OPENMP
+static std::atomic<int> num_threads{-1};
+#endif
 
 static void parallel_for_impl(const Range& range, const ParallelLoopBody& body, double nstripes);
 
@@ -223,12 +226,15 @@ static void parallel_for_impl(const Range& range, const ParallelLoopBody& body, 
 #ifdef MV_PARALLEL_FRAMEWORK
 #if defined USE_OPENMP
 
-#pragma omp parallel for schedule(dynamic) num_threads(numThreads > 0 ? numThreads : numThreadsMax)
+        const int threads = getNumThreads();
+#pragma omp parallel for schedule(dynamic) num_threads(threads)
         //for (int i = stripeRange.start; i < stripeRange.end; ++i)
         //    pbody(Range(i, i + 1));
 
-        for (int i = range.start; i < range.end; ++i)
+        for (int i = range.start; i < range.end; ++i) {
+            const ScopedNumThreads budget(threads);
             pbody(Range(i, i + 1));
+        }
 
 
 #elif defined USE_THREAD
@@ -324,12 +330,12 @@ private:
 
 class ParallelJob {
 public:
-    ParallelJob(const ThreadPool& thread_pool,
-        const Range& range,
+    ParallelJob(const Range& range,
         const ParallelLoopBody& body,
         unsigned nstripes,
-        unsigned expected_worker_count)
-        : thread_pool_(thread_pool),
+        unsigned expected_worker_count,
+        int configured_threads)
+        : configured_threads_(configured_threads),
         body_(body),
         range_(range),
         nstripes_(std::max(1u, nstripes)),
@@ -344,7 +350,8 @@ public:
     unsigned execute(bool is_worker_thread) {
         unsigned executed_tasks = 0;
         const int task_count = range_.size();
-        const unsigned configured = std::max(1u, thread_pool_.configured_threads());
+        const ScopedNumThreads budget(configured_threads_);
+        const unsigned configured = static_cast<unsigned>(configured_threads_);
         const unsigned remaining_multiplier = std::min(
             nstripes_, std::max(std::min(100u, configured * 4u), configured * 2u));
 
@@ -433,7 +440,7 @@ private:
         }
     }
 
-    const ThreadPool& thread_pool_;
+    const int configured_threads_;
     const ParallelLoopBody& body_;
     const Range range_;
     const unsigned nstripes_;
@@ -557,7 +564,7 @@ void ThreadPool::run(const Range& range, const ParallelLoopBody& body, double ns
         body(range);
         return;
     }
-    const std::size_t requested_threads = get_num_threads();
+    const int requested_threads = getNumThreads();
     const bool enough_work = (range.size() * nstripes >= 2.0) || (range.size() > 1 && nstripes <= 0.0);
 
     if (requested_threads <= 1 || !enough_work) {
@@ -580,8 +587,8 @@ void ThreadPool::run(const Range& range, const ParallelLoopBody& body, double ns
     reconfigure_(worker_count);
     const std::size_t workers_to_wake = std::min(static_cast<std::size_t>(range.size()), threads_.size());
     std::shared_ptr<ParallelJob> local_job(
-        new ParallelJob(*this, range, body, normalize_nstripes(range, nstripes),
-                        static_cast<unsigned>(workers_to_wake)));
+        new ParallelJob(range, body, normalize_nstripes(range, nstripes),
+                        static_cast<unsigned>(workers_to_wake), requested_threads));
     job_ = local_job;
     lock.unlock();
 
@@ -635,12 +642,13 @@ void parallel_for_thread(const Range& range, const ParallelLoopBody& body, doubl
 
 int getNumThreads(void)
 {
-    if (numThreads == 0)
-        return 1;
+    if (scoped_num_threads > 0)
+        return scoped_num_threads;
 
 #if defined USE_OPENMP
 
-    return numThreads > 0 ? numThreads : numThreadsMax;
+    const int count = num_threads.load(std::memory_order_relaxed);
+    return count > 0 ? count : numThreadsMax;
 
 #elif defined USE_THREAD
 
@@ -653,6 +661,17 @@ int getNumThreads(void)
 #endif
 }
 
+ScopedNumThreads::ScopedNumThreads(int threads)
+    : previous_(scoped_num_threads)
+{
+    scoped_num_threads = threads > 0 ? threads : static_cast<int>(defaultNumberOfThreads());
+}
+
+ScopedNumThreads::~ScopedNumThreads()
+{
+    scoped_num_threads = previous_;
+}
+
 int getThreadIndex(void)
 {
     return currentThreadIndex;
@@ -663,10 +682,8 @@ void setNumThreads(int threads_)
     int threads = (threads_ < 0)
         ? static_cast<int>(defaultNumberOfThreads())
         : std::max(threads_, 1);
-    numThreads = threads;
-
 #if defined USE_OPENMP
-    return;
+    num_threads.store(threads, std::memory_order_relaxed);
 
 #elif defined USE_THREAD
     ThreadPool::instance().set_num_threads(static_cast<unsigned>(threads));

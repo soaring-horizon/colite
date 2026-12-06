@@ -199,11 +199,7 @@ SequentialMatcherController::SequentialMatcherController(
 
 SequentialMatcherControllerSummary SequentialMatcherController::Run() const {
   options_.two_view_geometry.Check();
-  struct ThreadScope {
-    int previous = parallel::getNumThreads();
-    explicit ThreadScope(int requested) { parallel::setNumThreads(requested); }
-    ~ThreadScope() { parallel::setNumThreads(previous); }
-  } threads(options_.execution.num_threads);
+  const parallel::ScopedNumThreads threads(options_.execution.num_threads);
   SequentialMatcherControllerSummary summary;
   const std::vector<Camera> cameras =
       ReadWorkspaceCameras(options_.workspace_path);

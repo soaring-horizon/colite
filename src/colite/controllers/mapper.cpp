@@ -321,11 +321,7 @@ MapperControllerSummary MapperController::Run() const {
   }
   stage_times.Record("reconstruction_read");
 
-  struct ThreadScope {
-    int previous = parallel::getNumThreads();
-    explicit ThreadScope(int count) { parallel::setNumThreads(count <= 0 ? -1 : count); }
-    ~ThreadScope() { parallel::setNumThreads(previous); }
-  } mapper_threads(mapping_options.num_threads);
+  const parallel::ScopedNumThreads mapper_threads(mapping_options.num_threads);
   LOG(INFO) << "Mapper CPU threads=" << parallel::getNumThreads();
   MultiModelMappingOptions multi_options;
   multi_options.mapping = mapping_options;
