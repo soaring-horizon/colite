@@ -235,8 +235,7 @@ TEST(IncrementalTriangulatorTest,
           {static_cast<float>(pixel->x()), static_cast<float>(pixel->y()),
            1.0F, 0.0F});
       features.keypoints.push_back(
-          {static_cast<float>(pixel->x() + 100.0),
-           static_cast<float>(pixel->y()), 1.0F, 0.0F});
+          {1e30F, static_cast<float>(pixel->y()), 1.0F, 0.0F});
     }
     features.descriptors = DescriptorMatrix::Zero(
         static_cast<Eigen::Index>(features.keypoints.size()), 128);

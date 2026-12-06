@@ -339,10 +339,7 @@ MapperControllerSummary MapperController::Run() const {
   MultiModelMappingResult result;
   if (options_.global_mapping) {
     auto global = options_.global_options;
-    global.triangulation = mapping_options.mapper.triangulation;
-    global.bundle_adjustment = mapping_options.global_bundle_adjustment;
-    global.fixed_rotation_bundle_adjustment = mapping_options.global_bundle_adjustment;
-    global.observation_filter = mapping_options.global_observation_filter;
+    ApplyGlobalMappingRefinementOptions(mapping_options, &global);
     const auto summary = RunGlobalMapping(graph, global, &reconstruction);
     if (!summary.success) throw std::runtime_error("Global mapping failed: " + summary.message);
     IncrementalMappingSummary compatible;

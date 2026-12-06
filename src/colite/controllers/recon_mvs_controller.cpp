@@ -717,6 +717,9 @@ std::string FormatDistributionValue(double value) {
 }
 
 double Percentile(std::vector<float> values, double q) {
+  values.erase(std::remove_if(values.begin(), values.end(),
+                              [](float value) { return !std::isfinite(value); }),
+               values.end());
   if (values.empty()) {
     return std::numeric_limits<double>::quiet_NaN();
   }

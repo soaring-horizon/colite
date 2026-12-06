@@ -1634,11 +1634,7 @@ int ReconSfmController::Run(std::ostream& out) const {
   MultiModelMappingResult mapping_result;
   if (options.mapper_type == SfmMapperType::kGlobal) {
     GlobalMappingOptions global_options;
-    global_options.view_graph.min_num_inliers = 15;
-    global_options.view_graph.min_median_triangulation_angle_deg = 0.0;
-    global_options.triangulation = mapping_options.mapper.triangulation;
-    global_options.bundle_adjustment =
-        mapping_options.global_bundle_adjustment;
+    ApplyGlobalMappingRefinementOptions(mapping_options, &global_options);
     const GlobalMappingSummary global_summary =
         RunGlobalMapping(graph, global_options, &reconstruction);
     if (!global_summary.success) {
@@ -1654,6 +1650,8 @@ int ReconSfmController::Run(std::ostream& out) const {
         global_summary.triangulation;
     compatible_summary.global_bundle_adjustment =
         global_summary.bundle_adjustment;
+    compatible_summary.global_observation_filter =
+        global_summary.observation_filter;
     compatible_summary.message = global_summary.message;
     mapping_result.num_unregistered_images =
         reconstruction.Images().size() -

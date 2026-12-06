@@ -1538,7 +1538,9 @@ IncrementalTriangulatorSummary CompleteTracksByPoseAndDescriptors(
   IncrementalTriangulatorSummary summary;
   if (reconstruction == nullptr ||
       options.pose_guided_min_descriptor_support < 2 ||
+      !std::isfinite(options.pose_guided_max_reprojection_error_px) ||
       options.pose_guided_max_reprojection_error_px <= 0.0 ||
+      !std::isfinite(options.pose_guided_max_descriptor_angle_rad) ||
       options.pose_guided_max_descriptor_angle_rad <= 0.0) {
     summary.message = "Pose-guided track completion is disabled";
     return summary;
@@ -1580,7 +1582,23 @@ IncrementalTriangulatorSummary CompleteTracksByPoseAndDescriptors(
           const std::size_t num_features = std::min(
               {image.points2d.size(), target_features->keypoints.size(),
                static_cast<std::size_t>(target_features->DescriptorRows())});
-          std::map<std::pair<int, int>, std::vector<Point2DIdx>> grid;
+          using Cell = std::pair<int, int>;
+          const auto grid_cell = [&](double x, double y) -> std::optional<Cell> {
+            if (!std::isfinite(x) || !std::isfinite(y) ||
+                x < -cell_size || y < -cell_size ||
+                x > camera.width + cell_size ||
+                y > camera.height + cell_size) {
+              return std::nullopt;
+            }
+            const double col = std::floor(x / cell_size);
+            const double row = std::floor(y / cell_size);
+            constexpr int kMaxCell = std::numeric_limits<int>::max() - 1;
+            if (col > kMaxCell || row > kMaxCell) {
+              return std::nullopt;
+            }
+            return Cell{static_cast<int>(col), static_cast<int>(row)};
+          };
+          std::map<Cell, std::vector<Point2DIdx>> grid;
           for (Point2DIdx point2d_idx = 0; point2d_idx < num_features;
                ++point2d_idx) {
             if (image.points2d[point2d_idx].HasPoint3D()) {
@@ -1588,9 +1606,9 @@ IncrementalTriangulatorSummary CompleteTracksByPoseAndDescriptors(
             }
             const FeatureKeypoint& keypoint =
                 target_features->keypoints[point2d_idx];
-            grid[{static_cast<int>(std::floor(keypoint.x / cell_size)),
-                  static_cast<int>(std::floor(keypoint.y / cell_size))}]
-                .push_back(point2d_idx);
+            if (const auto cell = grid_cell(keypoint.x, keypoint.y)) {
+              grid[*cell].push_back(point2d_idx);
+            }
           }
 
           std::vector<Candidate>& image_candidates =
@@ -1614,10 +1632,11 @@ IncrementalTriangulatorSummary CompleteTracksByPoseAndDescriptors(
             if (!projected.has_value()) {
               continue;
             }
-            const int cell_x =
-                static_cast<int>(std::floor(projected->x() / cell_size));
-            const int cell_y =
-                static_cast<int>(std::floor(projected->y() / cell_size));
+            const auto cell = grid_cell(projected->x(), projected->y());
+            if (!cell) {
+              continue;
+            }
+            const auto [cell_x, cell_y] = *cell;
             for (int dy = -1; dy <= 1; ++dy) {
               for (int dx = -1; dx <= 1; ++dx) {
                 const auto grid_it = grid.find({cell_x + dx, cell_y + dy});
@@ -1629,7 +1648,7 @@ IncrementalTriangulatorSummary CompleteTracksByPoseAndDescriptors(
                       target_features->keypoints[target_idx].x,
                       target_features->keypoints[target_idx].y);
                   const double reprojection_error =
-                      (*projected - target_xy).norm();
+                      (*projected - target_xy).stableNorm();
                   if (reprojection_error >
                       options.pose_guided_max_reprojection_error_px) {
                     continue;

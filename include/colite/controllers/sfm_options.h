@@ -14,16 +14,26 @@
 
 #include "colite/matching/two_view_geometry_verifier.h"
 #include "colite/core/version.h"
+#include "colite/sfm/global_mapper.h"
 #include "colite/sfm/incremental_mapper.h"
 
 namespace colite::controllers {
 
 inline constexpr const char* kSfmMappingImplementationVersion =
-    "sfm_mapper_v73_global_component_exif_priors";
+    "sfm_mapper_v74_mapper_review";
 
 inline std::string SfmMappingImplementationKey() {
   return std::string(kSfmMappingImplementationVersion) + ":pose_solver=" +
          std::string(PoseSolverBackend());
+}
+
+inline void ApplyGlobalMappingRefinementOptions(
+    const IncrementalMappingOptions& mapping,
+    GlobalMappingOptions* global) {
+  global->triangulation = mapping.mapper.triangulation;
+  global->bundle_adjustment = mapping.global_bundle_adjustment;
+  global->fixed_rotation_bundle_adjustment = mapping.global_bundle_adjustment;
+  global->observation_filter = mapping.global_observation_filter;
 }
 
 inline void WriteInitializationRefinements(
