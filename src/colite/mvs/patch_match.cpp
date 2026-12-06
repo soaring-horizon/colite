@@ -4241,365 +4241,368 @@ StereoFusionResult FuseStereoDepthMapsWithViewCache(
   for (std::size_t image_idx = 0; image_idx < views.size(); ++image_idx) {
     const std::shared_ptr<const StereoFusionViewData> reference_view_data =
         options.preload_views ? preloaded_views[image_idx] : load_view(image_idx);
-    const int height = static_cast<int>(heights[image_idx]);
-    const int row_stripes = std::max(1, (height + 9) / 10);
-    parallel::parallel_for_(
-        parallel::Range(0, height),
-        [&](const parallel::Range& range) {
-          const std::size_t worker_idx = static_cast<std::size_t>(
-              std::max(0, parallel::getThreadIndex()));
-          FusionTaskResult& task =
-              task_results[std::min(worker_idx, task_results.size() - 1)];
-          StereoFusionResult& local = task.result;
-          const auto load_task_view =
-              [&](std::size_t requested_idx)
-              -> FusionViewHandle {
-            if (options.preload_views) {
-              return FusionViewHandle(preloaded_views[requested_idx].get());
+    const std::size_t height = heights[image_idx];
+    const int num_shards = static_cast<int>(std::min(num_workers, height));
+    const auto fuse_rows = [&](int shard) {
+      // A logical shard owns its scratch, regardless of the executor's
+      // worker numbering or whether the loop runs inline.
+      auto& task = task_results[static_cast<std::size_t>(shard)];
+      const std::size_t first_row = static_cast<std::size_t>(shard) * height / num_shards;
+      const std::size_t last_row = (static_cast<std::size_t>(shard) + 1) * height / num_shards;
+      StereoFusionResult& local = task.result;
+      const auto load_task_view =
+          [&](std::size_t requested_idx)
+          -> FusionViewHandle {
+        if (options.preload_views) {
+          return FusionViewHandle(preloaded_views[requested_idx].get());
+        }
+        std::shared_ptr<const StereoFusionViewData> loaded =
+            task.view_index[requested_idx].lock();
+        if (loaded) {
+          return FusionViewHandle(std::move(loaded));
+        }
+        loaded = load_view(requested_idx);
+        task.view_index[requested_idx] = loaded;
+        constexpr std::size_t kWorkerViewCacheCapacity = 4;
+        if (task.view_hot_cache.size() >= kWorkerViewCacheCapacity) {
+          task.view_hot_cache.erase(task.view_hot_cache.begin());
+        }
+        task.view_hot_cache.emplace_back(requested_idx, loaded);
+        return FusionViewHandle(std::move(loaded));
+      };
+      for (std::size_t row = first_row; row < last_row; ++row) {
+        for (std::size_t col = 0; col < widths[image_idx];
+             ++col) {
+          if (!reference_view_data->depth_map.IsValid(row, col)) {
+            continue;
+          }
+          const std::size_t seed_offset =
+              offset_of(image_idx, row, col);
+          if (visited[image_idx][seed_offset].load(
+                  std::memory_order_relaxed) != 0) {
+            continue;
+          }
+          if (!IsCompleteFusionPixel(
+                  *reference_view_data, options, row, col)) {
+            local.summary.num_skipped_pixels++;
+            continue;
+          }
+          if (!claim_pixel(image_idx, seed_offset)) {
+            continue;
+          }
+          const std::optional<FusionPixelData> seed_data =
+              MakeFusionPixelData(views[image_idx],
+                                  geometries[image_idx],
+                                  *reference_view_data, row, col);
+          if (!seed_data.has_value()) {
+            local.summary.num_skipped_pixels++;
+            continue;
+          }
+          local.summary.num_visited_pixels++;
+          if (++task.seed_epoch == 0) {
+            for (auto& projection : task.seed_projections) projection.epoch = 0;
+            task.seed_epoch = 1;
+          }
+
+          std::vector<FusionObservation>& track = task.track_scratch;
+          track.clear();
+          track.push_back({image_idx, row, col, 0, 1.0, 1.0, *seed_data});
+
+          for (std::size_t cursor = 0;
+               cursor < track.size() &&
+               track.size() < options.max_num_fused_observations;
+               ++cursor) {
+            const FusionObservation& current = track[cursor];
+            if (current.traversal_depth >= options.max_traversal_depth) {
+              continue;
             }
-            std::shared_ptr<const StereoFusionViewData> loaded =
-                task.view_index[requested_idx].lock();
-            if (loaded) {
-              return FusionViewHandle(std::move(loaded));
+            const FusionPixelData& current_data = current.data;
+            const FusionViewHandle
+                current_view_data =
+                    load_task_view(current.image_idx);
+            ConsistencyGraph::ImageIdRange source_image_ids;
+            if (options.prefer_fallback_source_images ||
+                current_view_data->consistency_graph.Empty()) {
+              source_image_ids = ConsistencyGraph::ImageIdRange(
+                  current_view_data->fallback_source_image_ids.data(),
+                  current_view_data->fallback_source_image_ids.size());
+            } else {
+              source_image_ids =
+                  current_view_data->consistency_graph.SourceImageIds(
+                      current.row, current.col);
             }
-            loaded = load_view(requested_idx);
-            task.view_index[requested_idx] = loaded;
-            constexpr std::size_t kWorkerViewCacheCapacity = 4;
-            if (task.view_hot_cache.size() >= kWorkerViewCacheCapacity) {
-              task.view_hot_cache.erase(task.view_hot_cache.begin());
-            }
-            task.view_hot_cache.emplace_back(requested_idx, loaded);
-            return FusionViewHandle(std::move(loaded));
-          };
-          for (int row_int = range.start; row_int < range.end; ++row_int) {
-            const std::size_t row = static_cast<std::size_t>(row_int);
-            for (std::size_t col = 0; col < widths[image_idx];
-                 ++col) {
-              if (!reference_view_data->depth_map.IsValid(row, col)) {
+            for (const ImageId source_image_id : source_image_ids) {
+              const std::size_t source_idx =
+                  find_image_idx(source_image_id);
+              // Match COLMAP's image-level fusion traversal: once an
+              // earlier reference image has completed, later seeds never
+              // traverse back into it. Its accepted pixels have already
+              // been claimed and retrying them only repeats projection,
+              // cache lookup, and visited checks.
+              if (source_idx == invalid_image_idx ||
+                  (options.skip_completed_reference_views &&
+                   source_idx < image_idx)) {
                 continue;
               }
-              const std::size_t seed_offset =
-                  offset_of(image_idx, row, col);
-              if (visited[image_idx][seed_offset].load(
-                      std::memory_order_relaxed) != 0) {
-                continue;
-              }
-              if (!IsCompleteFusionPixel(
-                      *reference_view_data, options, row, col)) {
-                local.summary.num_skipped_pixels++;
-                continue;
-              }
-              if (!claim_pixel(image_idx, seed_offset)) {
-                continue;
-              }
-              const std::optional<FusionPixelData> seed_data =
-                  MakeFusionPixelData(views[image_idx],
-                                      geometries[image_idx],
-                                      *reference_view_data, row, col);
-              if (!seed_data.has_value()) {
-                local.summary.num_skipped_pixels++;
-                continue;
-              }
-              local.summary.num_visited_pixels++;
-              if (++task.seed_epoch == 0) {
-                for (auto& projection : task.seed_projections) projection.epoch = 0;
-                task.seed_epoch = 1;
+              const std::size_t pair_offset =
+                  current.image_idx * views.size() + source_idx;
+              StereoFusionPairDiagnostics* pair_diagnostics = nullptr;
+              if (options.collect_diagnostics) {
+                pair_diagnostics =
+                    &task.pair_diagnostics[pair_offset];
+                task.pair_diagnostics_seen[pair_offset] = 1;
+                pair_diagnostics->reference_image_id =
+                    views[current.image_idx].image_id;
+                pair_diagnostics->source_image_id =
+                    views[source_idx].image_id;
+                pair_diagnostics->num_candidates++;
               }
 
-              std::vector<FusionObservation>& track = task.track_scratch;
-              track.clear();
-              track.push_back({image_idx, row, col, 0, 1.0, 1.0, *seed_data});
-
-              for (std::size_t cursor = 0;
-                   cursor < track.size() &&
-                   track.size() < options.max_num_fused_observations;
-                   ++cursor) {
-                const FusionObservation& current = track[cursor];
-                if (current.traversal_depth >= options.max_traversal_depth) {
-                  continue;
-                }
-                const FusionPixelData& current_data = current.data;
-                const FusionViewHandle
-                    current_view_data =
-                        load_task_view(current.image_idx);
-                ConsistencyGraph::ImageIdRange source_image_ids;
-                if (options.prefer_fallback_source_images ||
-                    current_view_data->consistency_graph.Empty()) {
-                  source_image_ids = ConsistencyGraph::ImageIdRange(
-                      current_view_data->fallback_source_image_ids.data(),
-                      current_view_data->fallback_source_image_ids.size());
-                } else {
-                  source_image_ids =
-                      current_view_data->consistency_graph.SourceImageIds(
-                          current.row, current.col);
-                }
-                for (const ImageId source_image_id : source_image_ids) {
-                  const std::size_t source_idx =
-                      find_image_idx(source_image_id);
-                  // Match COLMAP's image-level fusion traversal: once an
-                  // earlier reference image has completed, later seeds never
-                  // traverse back into it. Its accepted pixels have already
-                  // been claimed and retrying them only repeats projection,
-                  // cache lookup, and visited checks.
-                  if (source_idx == invalid_image_idx ||
-                      (options.skip_completed_reference_views &&
-                       source_idx < image_idx)) {
-                    continue;
-                  }
-                  const std::size_t pair_offset =
-                      current.image_idx * views.size() + source_idx;
-                  StereoFusionPairDiagnostics* pair_diagnostics = nullptr;
-                  if (options.collect_diagnostics) {
-                    pair_diagnostics =
-                        &task.pair_diagnostics[pair_offset];
-                    task.pair_diagnostics_seen[pair_offset] = 1;
-                    pair_diagnostics->reference_image_id =
-                        views[current.image_idx].image_id;
-                    pair_diagnostics->source_image_id =
-                        views[source_idx].image_id;
-                    pair_diagnostics->num_candidates++;
-                  }
-
-                  FusionRejectReason reject_reason = FusionRejectReason::kNone;
-                  FusionViewHandle
-                      source_view_data;
-                  std::optional<FusionObservation> source =
-                      ProjectFusionObservationToSource(
-                          views, geometries, load_task_view,
-                          widths[source_idx], heights[source_idx],
-                          &source_view_data, options,
-                          current, source_idx,
-                          current_data.xyz, seed_data->xyz,
-                          seed_data->normal.cast<double>(),
-                          &task.seed_projections[source_idx], task.seed_epoch,
-                          image_idx,
-                          min_normal_cosine,
-                          min_view_cosine,
-                          visited[source_idx].get(),
-                          options.collect_diagnostics
-                              ? &local.error_samples
-                              : nullptr,
-                          &reject_reason);
-                  if (!source.has_value()) {
-                    switch (reject_reason) {
-                      case FusionRejectReason::kVisited:
-                        if (pair_diagnostics != nullptr) {
-                          pair_diagnostics->num_rejected_visited++;
-                          pair_diagnostics->num_rejected_other++;
-                        }
-                        break;
-                      case FusionRejectReason::kNormal:
-                        local.summary.num_rejected_normal_observations++;
-                        if (pair_diagnostics != nullptr) {
-                          pair_diagnostics->num_rejected_normal++;
-                        }
-                        break;
-                      case FusionRejectReason::kView:
-                        local.summary.num_rejected_view_observations++;
-                        if (pair_diagnostics != nullptr) {
-                          pair_diagnostics->num_rejected_view++;
-                        }
-                        break;
-                      case FusionRejectReason::kProjection:
-                        if (pair_diagnostics != nullptr) {
-                          pair_diagnostics->num_rejected_projection++;
-                          pair_diagnostics->num_rejected_other++;
-                        }
-                        break;
-                      case FusionRejectReason::kDepth:
-                        if (pair_diagnostics != nullptr) {
-                          pair_diagnostics->num_rejected_depth++;
-                          pair_diagnostics->num_rejected_other++;
-                        }
-                        break;
-                      case FusionRejectReason::kMutualConsistency:
-                        if (pair_diagnostics != nullptr) {
-                          pair_diagnostics->num_rejected_mutual_consistency++;
-                          pair_diagnostics->num_rejected_other++;
-                        }
-                        break;
-                      case FusionRejectReason::kInvalid:
-                      case FusionRejectReason::kNone:
-                        if (pair_diagnostics != nullptr) {
-                          pair_diagnostics->num_rejected_invalid++;
-                          pair_diagnostics->num_rejected_other++;
-                        }
-                        break;
-                    }
-                    continue;
-                  }
-                  const std::size_t source_offset = offset_of(
-                      source->image_idx, source->row, source->col);
-                  if (!IsCompleteFusionPixel(
-                          *source_view_data, options, source->row,
-                          source->col)) {
-                    if (pair_diagnostics != nullptr) {
-                      pair_diagnostics->num_rejected_incomplete++;
-                      pair_diagnostics->num_rejected_other++;
-                    }
-                    continue;
-                  }
-                  if (!claim_pixel(source->image_idx, source_offset)) {
+              FusionRejectReason reject_reason = FusionRejectReason::kNone;
+              FusionViewHandle
+                  source_view_data;
+              std::optional<FusionObservation> source =
+                  ProjectFusionObservationToSource(
+                      views, geometries, load_task_view,
+                      widths[source_idx], heights[source_idx],
+                      &source_view_data, options,
+                      current, source_idx,
+                      current_data.xyz, seed_data->xyz,
+                      seed_data->normal.cast<double>(),
+                      &task.seed_projections[source_idx], task.seed_epoch,
+                      image_idx,
+                      min_normal_cosine,
+                      min_view_cosine,
+                      visited[source_idx].get(),
+                      options.collect_diagnostics
+                          ? &local.error_samples
+                          : nullptr,
+                      &reject_reason);
+              if (!source.has_value()) {
+                switch (reject_reason) {
+                  case FusionRejectReason::kVisited:
                     if (pair_diagnostics != nullptr) {
                       pair_diagnostics->num_rejected_visited++;
                       pair_diagnostics->num_rejected_other++;
                     }
-                    continue;
-                  }
-                  const std::optional<FusionPixelData> source_data =
-                      MakeFusionPixelData(
-                          views[source->image_idx],
-                          geometries[source->image_idx], *source_view_data,
-                          source->row, source->col, &source->data.normal);
-                  if (!source_data.has_value()) {
+                    break;
+                  case FusionRejectReason::kNormal:
+                    local.summary.num_rejected_normal_observations++;
                     if (pair_diagnostics != nullptr) {
-                      pair_diagnostics->num_rejected_incomplete++;
+                      pair_diagnostics->num_rejected_normal++;
+                    }
+                    break;
+                  case FusionRejectReason::kView:
+                    local.summary.num_rejected_view_observations++;
+                    if (pair_diagnostics != nullptr) {
+                      pair_diagnostics->num_rejected_view++;
+                    }
+                    break;
+                  case FusionRejectReason::kProjection:
+                    if (pair_diagnostics != nullptr) {
+                      pair_diagnostics->num_rejected_projection++;
                       pair_diagnostics->num_rejected_other++;
                     }
-                    continue;
-                  }
-                  if (pair_diagnostics != nullptr) {
-                    pair_diagnostics->num_accepted++;
-                  }
-                  local.summary.num_visited_pixels++;
-                  source->data = *source_data;
-                  track.push_back(*source);
-                  if (track.size() >= options.max_num_fused_observations) {
                     break;
-                  }
-                }
-              }
-
-              if (track.size() < options.min_num_fused_observations) {
-                local.summary.num_rejected_tracks++;
-                local.summary.num_skipped_pixels++;
-                continue;
-              }
-
-              Eigen::Vector3d xyz;
-              Eigen::Vector3d normal;
-              Eigen::Vector3d color;
-              const auto median_component =
-                  [&](const std::size_t axis, const int value_kind) {
-                    task.median_scratch.clear();
-                    for (const FusionObservation& observation : track) {
-                      const FusionPixelData& data = observation.data;
-                      if (value_kind == 0) {
-                        task.median_scratch.push_back(
-                            data.xyz[static_cast<int>(axis)]);
-                      } else if (value_kind == 1) {
-                        task.median_scratch.push_back(
-                            static_cast<double>(
-                                data.normal[static_cast<int>(axis)]));
-                      } else {
-                        task.median_scratch.push_back(
-                            static_cast<double>(
-                                data.color[static_cast<int>(axis)]));
-                      }
+                  case FusionRejectReason::kDepth:
+                    if (pair_diagnostics != nullptr) {
+                      pair_diagnostics->num_rejected_depth++;
+                      pair_diagnostics->num_rejected_other++;
                     }
-                    return FusionMedian(&task.median_scratch);
-                  };
-              for (std::size_t axis = 0; axis < 3; ++axis) {
-                xyz[static_cast<int>(axis)] = median_component(axis, 0);
-                normal[static_cast<int>(axis)] = median_component(axis, 1);
-                color[static_cast<int>(axis)] = median_component(axis, 2);
-              }
-              if (!xyz.allFinite() || !normal.allFinite() ||
-                  normal.squaredNorm() <= 0.0) {
-                local.summary.num_rejected_tracks++;
-                local.summary.num_skipped_pixels++;
+                    break;
+                  case FusionRejectReason::kMutualConsistency:
+                    if (pair_diagnostics != nullptr) {
+                      pair_diagnostics->num_rejected_mutual_consistency++;
+                      pair_diagnostics->num_rejected_other++;
+                    }
+                    break;
+                  case FusionRejectReason::kInvalid:
+                  case FusionRejectReason::kNone:
+                    if (pair_diagnostics != nullptr) {
+                      pair_diagnostics->num_rejected_invalid++;
+                      pair_diagnostics->num_rejected_other++;
+                    }
+                    break;
+                }
                 continue;
               }
-
-              normal.normalize();
-              for (int axis = 0; axis < 3; ++axis) {
-                color[axis] = std::round(ClampFloat(
-                    static_cast<float>(color[axis]), 0.0F, 255.0F));
-              }
-              FusedPoint fused_point;
-              fused_point.xyz = xyz;
-              fused_point.normal = normal.cast<float>();
-              fused_point.color = Eigen::Matrix<std::uint8_t, 3, 1>(
-                  static_cast<std::uint8_t>(color.x()),
-                  static_cast<std::uint8_t>(color.y()),
-                  static_cast<std::uint8_t>(color.z()));
-              fused_point.image_id = views[image_idx].image_id;
-              fused_point.row = row;
-              fused_point.col = col;
-              local.points.push_back(fused_point);
-
-              StereoFusionTrack track_diagnostics;
-              track_diagnostics.point_idx = local.points.size() - 1;
-              track_diagnostics.seed_image_id = views[image_idx].image_id;
-              track_diagnostics.seed_row = row;
-              track_diagnostics.seed_col = col;
-              track_diagnostics.num_observations = track.size();
-              track_diagnostics.view_angle_collected =
-                  collect_view_angles;
-              std::vector<std::uint32_t> point_visibility;
-              if (!compact_visibility) {
-                point_visibility.reserve(track.size());
-              }
-              std::uint64_t point_visibility_mask = 0;
-              double min_track_normal_cosine = 1.0;
-              double min_track_view_cosine = 1.0;
-              for (const FusionObservation& observation : track) {
-                if (compact_visibility) {
-                  point_visibility_mask |=
-                      std::uint64_t{1} << observation.image_idx;
-                } else {
-                  point_visibility.push_back(
-                      static_cast<std::uint32_t>(
-                          observation.image_idx));
+              const std::size_t source_offset = offset_of(
+                  source->image_idx, source->row, source->col);
+              if (!IsCompleteFusionPixel(
+                      *source_view_data, options, source->row,
+                      source->col)) {
+                if (pair_diagnostics != nullptr) {
+                  pair_diagnostics->num_rejected_incomplete++;
+                  pair_diagnostics->num_rejected_other++;
                 }
-                track_diagnostics.max_traversal_depth = std::max(
-                    track_diagnostics.max_traversal_depth,
-                    observation.traversal_depth);
-                min_track_normal_cosine =
-                    std::min(min_track_normal_cosine,
-                             observation.normal_cosine);
-                if (collect_view_angles) {
-                  min_track_view_cosine =
-                      std::min(min_track_view_cosine,
-                               observation.view_cosine);
+                continue;
+              }
+              if (!claim_pixel(source->image_idx, source_offset)) {
+                if (pair_diagnostics != nullptr) {
+                  pair_diagnostics->num_rejected_visited++;
+                  pair_diagnostics->num_rejected_other++;
                 }
+                continue;
               }
-              track_diagnostics.max_normal_angle_degrees =
-                  DegreesFromCosine(min_track_normal_cosine);
-              if (collect_view_angles) {
-                track_diagnostics.max_view_angle_degrees =
-                    DegreesFromCosine(min_track_view_cosine);
-              }
-              if (compact_visibility) {
-                std::uint64_t remaining = point_visibility_mask;
-                while (remaining != 0) {
-                  ++track_diagnostics.num_unique_images;
-                  remaining &= remaining - 1;
+              const std::optional<FusionPixelData> source_data =
+                  MakeFusionPixelData(
+                      views[source->image_idx],
+                      geometries[source->image_idx], *source_view_data,
+                      source->row, source->col, &source->data.normal);
+              if (!source_data.has_value()) {
+                if (pair_diagnostics != nullptr) {
+                  pair_diagnostics->num_rejected_incomplete++;
+                  pair_diagnostics->num_rejected_other++;
                 }
-              } else {
-                std::sort(point_visibility.begin(),
-                          point_visibility.end());
-                point_visibility.erase(
-                    std::unique(point_visibility.begin(),
-                                point_visibility.end()),
-                    point_visibility.end());
-                track_diagnostics.num_unique_images =
-                    point_visibility.size();
+                continue;
               }
-              local.tracks.push_back(track_diagnostics);
-              if (compact_visibility) {
-                local.points_visibility_masks.push_back(
-                    point_visibility_mask);
-              } else {
-                local.points_visibility.push_back(
-                    std::move(point_visibility));
+              if (pair_diagnostics != nullptr) {
+                pair_diagnostics->num_accepted++;
               }
-              local.summary.num_fusion_tracks++;
-              local.summary.num_fused_observations += track.size();
+              local.summary.num_visited_pixels++;
+              source->data = *source_data;
+              track.push_back(*source);
+              if (track.size() >= options.max_num_fused_observations) {
+                break;
+              }
             }
           }
-        },
-        static_cast<double>(row_stripes));
+
+          if (track.size() < options.min_num_fused_observations) {
+            local.summary.num_rejected_tracks++;
+            local.summary.num_skipped_pixels++;
+            continue;
+          }
+
+          Eigen::Vector3d xyz;
+          Eigen::Vector3d normal;
+          Eigen::Vector3d color;
+          const auto median_component =
+              [&](const std::size_t axis, const int value_kind) {
+                task.median_scratch.clear();
+                for (const FusionObservation& observation : track) {
+                  const FusionPixelData& data = observation.data;
+                  if (value_kind == 0) {
+                    task.median_scratch.push_back(
+                        data.xyz[static_cast<int>(axis)]);
+                  } else if (value_kind == 1) {
+                    task.median_scratch.push_back(
+                        static_cast<double>(
+                            data.normal[static_cast<int>(axis)]));
+                  } else {
+                    task.median_scratch.push_back(
+                        static_cast<double>(
+                            data.color[static_cast<int>(axis)]));
+                  }
+                }
+                return FusionMedian(&task.median_scratch);
+              };
+          for (std::size_t axis = 0; axis < 3; ++axis) {
+            xyz[static_cast<int>(axis)] = median_component(axis, 0);
+            normal[static_cast<int>(axis)] = median_component(axis, 1);
+            color[static_cast<int>(axis)] = median_component(axis, 2);
+          }
+          if (!xyz.allFinite() || !normal.allFinite() ||
+              normal.squaredNorm() <= 0.0) {
+            local.summary.num_rejected_tracks++;
+            local.summary.num_skipped_pixels++;
+            continue;
+          }
+
+          normal.normalize();
+          for (int axis = 0; axis < 3; ++axis) {
+            color[axis] = std::round(ClampFloat(
+                static_cast<float>(color[axis]), 0.0F, 255.0F));
+          }
+          FusedPoint fused_point;
+          fused_point.xyz = xyz;
+          fused_point.normal = normal.cast<float>();
+          fused_point.color = Eigen::Matrix<std::uint8_t, 3, 1>(
+              static_cast<std::uint8_t>(color.x()),
+              static_cast<std::uint8_t>(color.y()),
+              static_cast<std::uint8_t>(color.z()));
+          fused_point.image_id = views[image_idx].image_id;
+          fused_point.row = row;
+          fused_point.col = col;
+          local.points.push_back(fused_point);
+
+          StereoFusionTrack track_diagnostics;
+          track_diagnostics.point_idx = local.points.size() - 1;
+          track_diagnostics.seed_image_id = views[image_idx].image_id;
+          track_diagnostics.seed_row = row;
+          track_diagnostics.seed_col = col;
+          track_diagnostics.num_observations = track.size();
+          track_diagnostics.view_angle_collected =
+              collect_view_angles;
+          std::vector<std::uint32_t> point_visibility;
+          if (!compact_visibility) {
+            point_visibility.reserve(track.size());
+          }
+          std::uint64_t point_visibility_mask = 0;
+          double min_track_normal_cosine = 1.0;
+          double min_track_view_cosine = 1.0;
+          for (const FusionObservation& observation : track) {
+            if (compact_visibility) {
+              point_visibility_mask |=
+                  std::uint64_t{1} << observation.image_idx;
+            } else {
+              point_visibility.push_back(
+                  static_cast<std::uint32_t>(
+                      observation.image_idx));
+            }
+            track_diagnostics.max_traversal_depth = std::max(
+                track_diagnostics.max_traversal_depth,
+                observation.traversal_depth);
+            min_track_normal_cosine =
+                std::min(min_track_normal_cosine,
+                         observation.normal_cosine);
+            if (collect_view_angles) {
+              min_track_view_cosine =
+                  std::min(min_track_view_cosine,
+                           observation.view_cosine);
+            }
+          }
+          track_diagnostics.max_normal_angle_degrees =
+              DegreesFromCosine(min_track_normal_cosine);
+          if (collect_view_angles) {
+            track_diagnostics.max_view_angle_degrees =
+                DegreesFromCosine(min_track_view_cosine);
+          }
+          if (compact_visibility) {
+            std::uint64_t remaining = point_visibility_mask;
+            while (remaining != 0) {
+              ++track_diagnostics.num_unique_images;
+              remaining &= remaining - 1;
+            }
+          } else {
+            std::sort(point_visibility.begin(),
+                      point_visibility.end());
+            point_visibility.erase(
+                std::unique(point_visibility.begin(),
+                            point_visibility.end()),
+                point_visibility.end());
+            track_diagnostics.num_unique_images =
+                point_visibility.size();
+          }
+          local.tracks.push_back(track_diagnostics);
+          if (compact_visibility) {
+            local.points_visibility_masks.push_back(
+                point_visibility_mask);
+          } else {
+            local.points_visibility.push_back(
+                std::move(point_visibility));
+          }
+          local.summary.num_fusion_tracks++;
+          local.summary.num_fused_observations += track.size();
+        }
+      }
+    };
+    parallel::parallel_for_(parallel::Range(0, num_shards),
+                           [&](const parallel::Range& shards) {
+      for (int shard = shards.start; shard < shards.end; ++shard) {
+        fuse_rows(shard);
+      }
+    });
   }
 
   std::vector<StereoFusionPairDiagnostics> pair_diagnostics_matrix(
