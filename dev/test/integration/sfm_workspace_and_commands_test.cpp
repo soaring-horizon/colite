@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <locale>
 #include <optional>
 #include <set>
 #include <sstream>
@@ -399,6 +400,13 @@ TEST(SfmWorkspaceTest, RejectsTruncatedTextObservationsAndTracks) {
 }
 
 TEST(SfmWorkspaceTest, RoundTripsManifestFeaturesAndMatches) {
+  struct CommaDecimal : std::numpunct<char> {
+    char do_decimal_point() const override { return ','; }
+  };
+  struct RestoreLocale {
+    std::locale previous;
+    ~RestoreLocale() { std::locale::global(previous); }
+  } restore{std::locale::global(std::locale(std::locale::classic(), new CommaDecimal))};
   const std::filesystem::path workspace =
       std::filesystem::temp_directory_path() / "colite_sfm_workspace_test";
   std::filesystem::remove_all(workspace);
@@ -408,7 +416,7 @@ TEST(SfmWorkspaceTest, RoundTripsManifestFeaturesAndMatches) {
   camera.model_id = CameraModelId::kPinhole;
   camera.width = 640;
   camera.height = 480;
-  camera.params = {500.0, 500.0, 320.0, 240.0};
+  camera.params = {500.25, 500.0, 320.0, 240.0};
   camera.has_prior_focal_length = true;
 
   Image image1;
@@ -422,7 +430,7 @@ TEST(SfmWorkspaceTest, RoundTripsManifestFeaturesAndMatches) {
   image2.camera_id = 1;
   image2.name = "image2.jpg";
   image2.file_path = "/tmp/image2.jpg";
-  image2.prior_position = Eigen::Vector3d(1.0, 2.0, 3.0);
+  image2.prior_position = Eigen::Vector3d(1.25, 2.0, 3.0);
 
   WriteWorkspaceCameras(workspace, {camera});
   WriteWorkspaceImages(workspace, {image1, image2});
@@ -441,6 +449,10 @@ TEST(SfmWorkspaceTest, RoundTripsManifestFeaturesAndMatches) {
   WriteWorkspaceMatches(workspace, graph);
   WriteWorkspaceVerifiedGeometries(workspace, graph);
 
+  EXPECT_NE(ReadTextFile(workspace / "cameras.txt").find("500.25"), std::string::npos);
+  EXPECT_NE(ReadTextFile(workspace / "images.tsv").find("\t1.25\t"), std::string::npos);
+  EXPECT_NE(ReadTextFile(workspace / "matches/verified_matches.tsv").find("\t3.5\t"),
+            std::string::npos);
   const std::vector<Camera> cameras = ReadWorkspaceCameras(workspace);
   const std::vector<Image> images = ReadWorkspaceImages(workspace);
   const FeatureSet loaded_features = ReadWorkspaceFeatureSet(workspace, 1);
@@ -454,7 +466,7 @@ TEST(SfmWorkspaceTest, RoundTripsManifestFeaturesAndMatches) {
   ASSERT_EQ(images.size(), 2U);
   EXPECT_EQ(images[1].name, "image2.jpg");
   ASSERT_TRUE(images[1].prior_position.has_value());
-  EXPECT_NEAR(images[1].prior_position->x(), 1.0, 1e-12);
+  EXPECT_NEAR(images[1].prior_position->x(), 1.25, 1e-12);
   EXPECT_NEAR(images[1].prior_position->y(), 2.0, 1e-12);
   EXPECT_NEAR(images[1].prior_position->z(), 3.0, 1e-12);
   ASSERT_EQ(loaded_features.keypoints.size(), 2U);
@@ -714,6 +726,17 @@ TEST(SfmWorkspaceTest, RoundTripsStageCacheMetadata) {
 
   std::filesystem::remove(workspace / "features" / "1.bin");
   EXPECT_FALSE(WorkspaceCacheIsValid(workspace, "features", hash));
+}
+
+TEST(SfmWorkspaceTest, FailedWorkspaceOutputCannotPublishCache) {
+  const auto workspace = std::filesystem::temp_directory_path() / "colite_failed_workspace_write";
+  std::filesystem::remove_all(workspace);
+  std::filesystem::create_directories(workspace / "cameras.txt");
+  EXPECT_THROW(WriteWorkspaceCameras(workspace, {}), std::runtime_error);
+  EXPECT_THROW(WriteWorkspaceCacheMetadata(workspace, "features", "fixed-options", {},
+                                          {"features/1.bin"}), std::runtime_error);
+  EXPECT_FALSE(std::filesystem::exists(WorkspaceCacheMetadataPath(workspace, "features")));
+  std::filesystem::remove_all(workspace);
 }
 
 TEST(SfmWorkspaceTest, CacheRejectsTruncatedArtifactsAndPartialMetadata) {

@@ -179,7 +179,15 @@ std::vector<std::string> DataLines(const std::filesystem::path& path) {
     }
     lines.push_back(line);
   }
+  if (!file.eof() || file.bad()) {
+    throw std::runtime_error("Failed to read workspace file: " + path.string());
+  }
   return lines;
+}
+
+void FinishWorkspaceOutput(std::ofstream& file, const std::filesystem::path& path) {
+  file.close();
+  if (!file) throw std::runtime_error("Failed to write workspace file: " + path.string());
 }
 
 std::vector<std::pair<std::string, std::string>> ColmapImageEntries(
@@ -250,6 +258,7 @@ TwoViewGeometry::Type GeometryTypeFromInt(int value) {
 std::string VerifiedPrefix(const ImagePair& pair, const TwoViewGeometry& geometry) {
   const Pose3 pose = geometry.cam2_from_cam1.value_or(Pose3{});
   std::ostringstream prefix;
+  prefix.imbue(std::locale::classic());
   prefix << pair.image_id1 << "\t" << pair.image_id2 << "\t"
          << static_cast<int>(geometry.type) << "\t" << std::setprecision(17)
          << geometry.median_triangulation_angle << "\t" << pose.q_cw.w()
@@ -377,6 +386,7 @@ std::filesystem::path NormalizeRequiredFile(
 
 std::string ToHex(std::uint64_t value) {
   std::ostringstream stream;
+  stream.imbue(std::locale::classic());
   stream << std::hex << std::setw(16) << std::setfill('0') << value;
   return stream.str();
 }
@@ -560,19 +570,24 @@ void WriteWorkspaceCacheMetadata(
   for (const auto& [key, value] : values) {
     body << "value\t" << key << "\t" << value << "\n";
   }
-  body << "artifact_fingerprint\t"
-       << CacheArtifactFingerprint(workspace_path, required_files) << "\n";
+  const auto fingerprint = CacheArtifactFingerprint(workspace_path, required_files);
+  if (fingerprint.empty()) {
+    throw std::runtime_error("Workspace cache has missing or unreadable artifacts: " +
+                             path.string());
+  }
+  body << "artifact_fingerprint\t" << fingerprint << "\n";
   const auto text = body.str();
-  const std::filesystem::path temporary = path.string() + ".tmp";
-  std::ofstream file(temporary, std::ios::binary);
-  file << text << "complete\t" << CacheBodyChecksum(text) << "\n";
-  file.close();
-  if (!file) throw std::runtime_error("Failed to write workspace cache: " + path.string());
-  std::error_code error;
-  std::filesystem::rename(temporary, path, error);
-  if (error) {
-    std::filesystem::remove(path);
+  auto temporary = path;
+  temporary += ".tmp";
+  try {
+    std::ofstream file(temporary, std::ios::binary);
+    file << text << "complete\t" << CacheBodyChecksum(text) << "\n";
+    FinishWorkspaceOutput(file, temporary);
     std::filesystem::rename(temporary, path);
+  } catch (...) {
+    std::error_code ignored;
+    std::filesystem::remove(temporary, ignored);
+    throw;
   }
 }
 
@@ -650,7 +665,9 @@ bool WorkspaceCacheIsValid(const std::filesystem::path& workspace_path,
 void WriteWorkspaceCameras(const std::filesystem::path& workspace_path,
                            const std::vector<Camera>& cameras) {
   std::filesystem::create_directories(workspace_path);
-  std::ofstream file(workspace_path / "cameras.txt");
+  const auto path = workspace_path / "cameras.txt";
+  std::ofstream file(path);
+  file.imbue(std::locale::classic());
   file << "# CAMERA_ID MODEL WIDTH HEIGHT PARAMS[] PRIOR_FOCAL=<0|1>\n";
   for (const Camera& camera : cameras) {
     file << camera.id << " " << CameraModelIdToName(camera.model_id) << " "
@@ -661,6 +678,7 @@ void WriteWorkspaceCameras(const std::filesystem::path& workspace_path,
     file << " PRIOR_FOCAL=" << (camera.has_prior_focal_length ? 1 : 0)
          << "\n";
   }
+  FinishWorkspaceOutput(file, path);
 }
 
 std::vector<Camera> ReadWorkspaceCameras(
@@ -668,9 +686,12 @@ std::vector<Camera> ReadWorkspaceCameras(
   std::vector<Camera> cameras;
   for (const std::string& line : DataLines(workspace_path / "cameras.txt")) {
     std::istringstream stream(line);
+    stream.imbue(std::locale::classic());
     Camera camera;
     std::string model_name;
-    stream >> camera.id >> model_name >> camera.width >> camera.height;
+    if (!(stream >> camera.id >> model_name >> camera.width >> camera.height)) {
+      throw std::runtime_error("Invalid workspace camera entry: " + line);
+    }
     camera.model_id = CameraModelNameToId(model_name);
     const std::size_t num_params =
         GetCameraModelSpec(camera.model_id).param_names.size();
@@ -701,7 +722,9 @@ std::vector<Camera> ReadWorkspaceCameras(
 void WriteWorkspaceImages(const std::filesystem::path& workspace_path,
                           const std::vector<Image>& images) {
   std::filesystem::create_directories(workspace_path);
-  std::ofstream file(workspace_path / "images.tsv");
+  const auto path = workspace_path / "images.tsv";
+  std::ofstream file(path);
+  file.imbue(std::locale::classic());
   file << "# image_id\tcamera_id\tname\tfile_path\tprior_x\tprior_y\tprior_z\n";
   for (const Image& image : images) {
     file << image.id << "\t" << image.camera_id << "\t" << image.name << "\t"
@@ -713,6 +736,7 @@ void WriteWorkspaceImages(const std::filesystem::path& workspace_path,
     }
     file << "\n";
   }
+  FinishWorkspaceOutput(file, path);
 }
 
 std::vector<Image> ReadWorkspaceImages(
@@ -736,13 +760,17 @@ std::vector<Image> ReadWorkspaceImages(
       std::getline(stream, x_text, '\t');
       std::getline(stream, y_text, '\t');
       std::getline(stream, z_text);
-      if (x_text.empty() || y_text.empty() || z_text.empty()) {
-        throw std::runtime_error("Invalid workspace image prior entry: " +
-                                 line);
-      }
-      image.prior_position = Eigen::Vector3d(std::stod(x_text),
-                                             std::stod(y_text),
-                                             std::stod(z_text));
+      const auto parse_prior = [&line](const std::string& value) {
+        std::istringstream number(value);
+        number.imbue(std::locale::classic());
+        double coordinate;
+        if (!(number >> coordinate) || !(number >> std::ws).eof()) {
+          throw std::runtime_error("Invalid workspace image prior entry: " + line);
+        }
+        return coordinate;
+      };
+      image.prior_position = Eigen::Vector3d(
+          parse_prior(x_text), parse_prior(y_text), parse_prior(z_text));
     }
     if (image.id == kInvalidImageId || image.camera_id == kInvalidCameraId ||
         image.name.empty()) {
@@ -775,9 +803,9 @@ void WriteWorkspaceFeatureSet(const std::filesystem::path& workspace_path,
         "Feature keypoint and descriptor row counts do not match");
   }
   std::filesystem::create_directories(WorkspaceFeaturesPath(workspace_path));
-  std::ofstream file(WorkspaceFeaturesPath(workspace_path) /
-                         (std::to_string(image_id) + ".bin"),
-                     std::ios::binary);
+  const auto path = WorkspaceFeaturesPath(workspace_path) /
+                    (std::to_string(image_id) + ".bin");
+  std::ofstream file(path, std::ios::binary);
   const std::uint32_t extractor_type =
       static_cast<std::uint32_t>(features.extractor_type);
   const std::uint32_t scalar_type =
@@ -823,6 +851,7 @@ void WriteWorkspaceFeatureSet(const std::filesystem::path& workspace_path,
                static_cast<std::streamsize>(features.descriptors.size() *
                                             sizeof(float)));
   }
+  FinishWorkspaceOutput(file, path);
 }
 
 FeatureSet ReadWorkspaceFeatureSet(const std::filesystem::path& workspace_path,
@@ -987,7 +1016,9 @@ void WriteWorkspaceMatches(const std::filesystem::path& workspace_path,
   std::vector<char> buffer(1024 * 1024);
   std::ofstream file;
   file.rdbuf()->pubsetbuf(buffer.data(), buffer.size());
-  file.open(WorkspaceMatchesPath(workspace_path) / "raw_matches.tsv");
+  const auto path = WorkspaceMatchesPath(workspace_path) / "raw_matches.tsv";
+  file.open(path);
+  file.imbue(std::locale::classic());
   file << "# image_id1\timage_id2\tidx1\tidx2\n";
   for (const auto& [pair, matches] : graph.matches) {
     if (matches.empty()) {
@@ -998,6 +1029,7 @@ void WriteWorkspaceMatches(const std::filesystem::path& workspace_path,
            << "\t" << match.idx2 << "\n";
     }
   }
+  FinishWorkspaceOutput(file, path);
 }
 
 void ReadWorkspaceMatches(const std::filesystem::path& workspace_path,
@@ -1018,6 +1050,7 @@ void ReadWorkspaceMatches(const std::filesystem::path& workspace_path,
     if (!line.empty() && line.back() == '\r') line.pop_back();
     if (line.empty() || line.front() == '#') continue;
     std::istringstream stream(line);
+    stream.imbue(std::locale::classic());
     ImageId image_id1 = kInvalidImageId;
     ImageId image_id2 = kInvalidImageId;
     FeatureMatch match;
@@ -1033,6 +1066,9 @@ void ReadWorkspaceMatches(const std::filesystem::path& workspace_path,
     if (image_id1 > image_id2) std::swap(match.idx1, match.idx2);
     matches.push_back(match);
   }
+  if (!file.eof() || file.bad()) {
+    throw std::runtime_error("Failed to read raw matches: " + path.string());
+  }
   for (auto& [pair, matches] : grouped) {
     if (pair.image_id1 == pair.image_id2) {
       throw std::invalid_argument("Cannot store matches for the same image");
@@ -1047,8 +1083,9 @@ void WriteWorkspaceVerifiedGeometries(
   std::vector<char> buffer(1024 * 1024);
   std::ofstream file;
   file.rdbuf()->pubsetbuf(buffer.data(), buffer.size());
-  file.open(WorkspaceMatchesPath(workspace_path) / "verified_matches.tsv");
-  if (!file) throw std::runtime_error("Failed to write verified geometries");
+  const auto path = WorkspaceMatchesPath(workspace_path) / "verified_matches.tsv";
+  file.open(path);
+  file.imbue(std::locale::classic());
   file << "# COLITE_VERIFIED_GEOMETRIES 2\n"
           "# Columns: pair ID1 ID2 CONFIG FLAGS MEDIAN_ANGLE NUM_INLIERS F[9] E[9] H[9] QW QX QY QZ TX TY TZ\n"
           "# FLAGS: F=1 E=2 H=4 POSE=8; matrices are row-major.\n";
@@ -1081,7 +1118,7 @@ void WriteWorkspaceVerifiedGeometries(
       file << prefix << match.idx1 << '\t' << match.idx2 << '\n';
     }
   }
-  if (!file) throw std::runtime_error("Failed to write verified geometries");
+  FinishWorkspaceOutput(file, path);
 }
 
 void ReadWorkspaceVerifiedGeometries(
@@ -1113,6 +1150,7 @@ void ReadWorkspaceVerifiedGeometries(
     if (line.rfind("# pair ", 0) == 0) {
       if (!modern) fail();
       std::istringstream stream(line.substr(7));
+      stream.imbue(std::locale::classic());
       ImagePair pair;
       int type = 0, flags = 0;
       std::int64_t count = -1;
@@ -1154,10 +1192,12 @@ void ReadWorkspaceVerifiedGeometries(
     if (previous_geometry && !previous_prefix.empty() &&
         line.compare(0, previous_prefix.size(), previous_prefix) == 0) {
       std::istringstream stream(line.substr(previous_prefix.size()));
+      stream.imbue(std::locale::classic());
       std::string extra;
       if (!(stream >> idx1 >> idx2) || (stream >> extra)) fail();
     } else {
       std::istringstream stream(line);
+      stream.imbue(std::locale::classic());
       ImageId id1 = kInvalidImageId, id2 = kInvalidImageId;
       int type = -1;
       TwoViewGeometry geometry;
@@ -1206,7 +1246,7 @@ void ReadWorkspaceVerifiedGeometries(
       previous_geometry->inlier_matches.push_back({static_cast<Point2DIdx>(idx1), static_cast<Point2DIdx>(idx2)});
     }
   }
-  if (!file.eof()) throw std::runtime_error("Failed while reading verified geometries");
+  if (!file.eof() || file.bad()) throw std::runtime_error("Failed while reading verified geometries");
   for (const auto& [pair, geometry] : grouped) {
     if (modern && (geometry.inlier_matches.size() != expected.at(pair) ||
                    (geometry.inlier_matches.empty() && !empty_pairs.count(pair)))) fail();
@@ -1311,10 +1351,10 @@ void WriteSparseReconstruction(
              << static_cast<int>(point3d.color.y()) << " "
              << static_cast<int>(point3d.color.z()) << "\n";
   }
-  cameras_file.close();
-  images_file.close();
-  points_file.close();
-  ply_file.close();
+  FinishWorkspaceOutput(cameras_file, sparse_path / "cameras.txt");
+  FinishWorkspaceOutput(images_file, sparse_path / "images.txt");
+  FinishWorkspaceOutput(points_file, sparse_path / "points3D.txt");
+  FinishWorkspaceOutput(ply_file, sparse_path / "points3D.ply");
 }
 
 void WriteColmapBinaryReconstruction(
@@ -1401,12 +1441,9 @@ void WriteColmapBinaryReconstruction(
                   static_cast<std::uint32_t>(element.point2d_idx));
     }
   }
-  cameras_file.close();
-  images_file.close();
-  points_file.close();
-  if (!cameras_file || !images_file || !points_file) {
-    throw std::runtime_error("Failed to finish COLMAP binary model");
-  }
+  FinishWorkspaceOutput(cameras_file, model_path / "cameras.bin");
+  FinishWorkspaceOutput(images_file, model_path / "images.bin");
+  FinishWorkspaceOutput(points_file, model_path / "points3D.bin");
 }
 
 void WriteColmapReconstruction(
