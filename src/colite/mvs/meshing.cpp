@@ -31,11 +31,13 @@
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <mutex>
 #include <numeric>
 #include <optional>
 #include <random>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -77,6 +79,56 @@ std::vector<char*> MutableArguments(std::vector<std::string>* arguments) {
     result.push_back(argument.data());
   }
   return result;
+}
+
+// Build and trim next to the destination, allowing a single publication rename.
+class PoissonOutputFiles {
+ public:
+  explicit PoissonOutputFiles(const std::filesystem::path& destination) {
+    std::random_device random;
+    for (int attempt = 0; attempt < 8; ++attempt) {
+      auto candidate = destination.parent_path() /
+          (".colite-poisson-" + std::to_string(random()) + "-" + std::to_string(random()));
+      if (std::filesystem::create_directory(candidate)) {
+        directory_ = std::move(candidate);
+        return;
+      }
+    }
+    throw std::runtime_error("Cannot create Poisson staging directory");
+  }
+
+  ~PoissonOutputFiles() {
+    std::error_code ignored;
+    std::filesystem::remove(Untrimmed(), ignored);
+    std::filesystem::remove(Trimmed(), ignored);
+    std::filesystem::remove(directory_, ignored);
+  }
+
+  std::filesystem::path Untrimmed() const { return directory_ / "raw.ply"; }
+  std::filesystem::path Trimmed() const { return directory_ / "trimmed.ply"; }
+
+ private:
+  std::filesystem::path directory_;
+};
+
+bool HasPoissonSurface(const std::filesystem::path& path) {
+  std::ifstream file(path);
+  std::string line;
+  if (!std::getline(file, line) || line != "ply") return false;
+  std::size_t vertices = 0, faces = 0;
+  while (std::getline(file, line)) {
+    if (line == "end_header") {
+      return vertices > 0 && faces > 0 && file.peek() != std::char_traits<char>::eof();
+    }
+    std::istringstream fields(line);
+    std::string keyword, element;
+    if (fields >> keyword >> element && keyword == "element") {
+      if (element == "vertex") fields >> vertices;
+      if (element == "face") fields >> faces;
+      if (!fields) return false;
+    }
+  }
+  return false;
 }
 
 class ScopedOpenMpThreads {
@@ -173,12 +225,14 @@ bool PoissonMeshing(const PoissonMeshingOptions& options,
     std::filesystem::create_directories(output_path.parent_path());
   }
   const ScopedOpenMpThreads thread_scope(options.num_threads);
+  const PoissonOutputFiles staging(output_path);
+  const auto raw = staging.Untrimmed();
 
   std::vector<std::string> arguments = {"colite_poisson_recon",
                                         "--in",
                                         input_path.string(),
                                         "--out",
-                                        output_path.string(),
+                                        raw.string(),
                                         "--pointWeight",
                                         std::to_string(options.point_weight),
                                         "--depth",
@@ -202,16 +256,26 @@ bool PoissonMeshing(const PoissonMeshingOptions& options,
                       mutable_arguments.data()) != EXIT_SUCCESS) {
     return false;
   }
-  if (options.trim == 0.0) {
-    return true;
+  if (!HasPoissonSurface(raw)) {
+    throw std::runtime_error("Poisson reconstruction produced an empty or invalid surface");
   }
-
-  arguments = {
-      "colite_surface_trimmer", "--in",   output_path.string(),        "--out",
-      output_path.string(),     "--trim", std::to_string(options.trim), "--ascii"};
-  mutable_arguments = MutableArguments(&arguments);
-  return RunSurfaceTrimmer(static_cast<int>(mutable_arguments.size()),
-                           mutable_arguments.data()) == EXIT_SUCCESS;
+  auto completed = raw;
+  if (options.trim > 0.0) {
+    completed = staging.Trimmed();
+    arguments = {"colite_surface_trimmer", "--in", raw.string(), "--out",
+                 completed.string(), "--trim", std::to_string(options.trim), "--ascii"};
+    mutable_arguments = MutableArguments(&arguments);
+    if (RunSurfaceTrimmer(static_cast<int>(mutable_arguments.size()),
+                          mutable_arguments.data()) != EXIT_SUCCESS) {
+      return false;
+    }
+    if (!HasPoissonSurface(completed)) {
+      throw std::runtime_error("Poisson trimming produced an empty or invalid surface. "
+                               "Reduce PoissonMeshing.trim or use 0 to disable trimming.");
+    }
+  }
+  std::filesystem::rename(completed, output_path);
+  return true;
 #endif
 }
 

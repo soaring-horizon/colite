@@ -358,6 +358,7 @@ int RunPoissonMesher(const std::vector<std::string>& argv,
     const auto options = ParseOptions<mvs::PoissonMeshingOptions>(args);
     StageSpec spec{"poisson_mesher", StageRoot(args, output), {input},
                    {output}, AlgorithmArguments(argv)};
+    spec.arguments.push_back("@implementation=poisson_mesher_v2");
     stage_result = RunStage(spec, ParseStageOptions(args), [&] {
       if (!mvs::PoissonMeshing(options, input, output)) {
         throw std::runtime_error("Poisson reconstruction failed");

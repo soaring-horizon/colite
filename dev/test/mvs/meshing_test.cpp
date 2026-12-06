@@ -107,6 +107,17 @@ TEST(PoissonMeshingTest, SingleThreadCallsAreRepeatable) {
   options.depth = 4;
   ASSERT_TRUE(PoissonMeshing(options, root / "input.ply", root / "restored.ply"));
   EXPECT_EQ(contents(root / "a.ply"), contents(root / "restored.ply"));
+
+  options.trim = 1e6;
+  const auto previous_surface = contents(root / "a.ply");
+  EXPECT_THROW(PoissonMeshing(options, root / "input.ply", root / "a.ply"), std::runtime_error);
+  EXPECT_EQ(contents(root / "a.ply"), previous_surface);
+  EXPECT_THROW(PoissonMeshing(options, root / "input.ply", root / "empty.ply"),
+               std::runtime_error);
+  EXPECT_FALSE(std::filesystem::exists(root / "empty.ply"));
+  for (const auto& entry : std::filesystem::directory_iterator(root)) {
+    EXPECT_TRUE(entry.is_regular_file());
+  }
   std::filesystem::remove_all(root);
 }
 
