@@ -28,6 +28,7 @@
 #include "colite/exe/sfm_options.h"
 #include "colite/io/camera_prior.h"
 #include "colite/io/sfm_workspace.h"
+#include "colite/matching/vocabulary_tree.h"
 
 namespace colite {
 namespace {
@@ -1299,6 +1300,8 @@ TEST(SfmWorkspaceTest, SequentialMatcherReusesRawAndGeometryCaches) {
   EXPECT_TRUE(second.geometry_cache_hit);
   EXPECT_EQ(second.num_pairs, first.num_pairs);
   EXPECT_EQ(second.num_verified_inliers, first.num_verified_inliers);
+  EXPECT_EQ(second.feature_loading_seconds, 0.0);
+  EXPECT_EQ(second.descriptor_preparation_seconds, 0.0);
   options.two_view_geometry.max_error_px += 1e-8;
   const auto geometry_changed = controllers::SequentialMatcherController(options).Run();
   EXPECT_TRUE(geometry_changed.raw_match_cache_hit);
@@ -1329,6 +1332,26 @@ TEST(SfmWorkspaceTest, SequentialMatcherReusesRawAndGeometryCaches) {
       "--SiftMatching.max_ratio", "1", "--SiftMatching.max_distance", "0.7",
       "--SiftMatching.cross_check", "0", "--TwoViewGeometry.max_error", "2.5"},
       cli_out, cli_err), 0) << cli_err.str();
+
+  options.matching_strategy = MatchingStrategy::kVocabTree;
+  options.vocab_tree_path = workspace / "vocab.bin";
+  VocabularyTree tree;
+  tree.descriptor_dim = 128;
+  tree.branching = 2;
+  tree.num_iterations = 1;
+  tree.nodes.push_back({std::vector<float>(128, 0.25F), {}, 0});
+  tree.Write(options.vocab_tree_path);
+  EXPECT_FALSE(controllers::SequentialMatcherController(options).Run().raw_match_cache_hit);
+  EXPECT_TRUE(controllers::SequentialMatcherController(options).Run().raw_match_cache_hit);
+  const auto mtime = std::filesystem::last_write_time(options.vocab_tree_path);
+  const auto length = std::filesystem::file_size(options.vocab_tree_path);
+  tree.nodes.front().center[0] = 0.75F;
+  tree.Write(options.vocab_tree_path);
+  ASSERT_EQ(std::filesystem::file_size(options.vocab_tree_path), length);
+  std::filesystem::last_write_time(options.vocab_tree_path, mtime);
+  const auto changed_vocabulary = controllers::SequentialMatcherController(options).Run();
+  EXPECT_FALSE(changed_vocabulary.raw_match_cache_hit);
+  EXPECT_FALSE(changed_vocabulary.geometry_cache_hit);
   std::filesystem::remove_all(workspace);
 }
 

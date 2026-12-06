@@ -391,6 +391,21 @@ std::string ToHex(std::uint64_t value) {
   return stream.str();
 }
 
+void UpdateFileContentHash(const std::filesystem::path& path, std::uint64_t* hash) {
+  std::ifstream file(path, std::ios::binary);
+  if (!file) throw std::runtime_error("Cannot fingerprint file: " + path.string());
+  const auto size = std::filesystem::file_size(path);
+  HashBytes(hash, &size, sizeof(size));
+  std::array<char, 64 * 1024> buffer;
+  while (file) {
+    file.read(buffer.data(), buffer.size());
+    HashBytes(hash, buffer.data(), static_cast<std::size_t>(file.gcount()));
+  }
+  if (!file.eof() || file.bad()) {
+    throw std::runtime_error("Failed to fingerprint file: " + path.string());
+  }
+}
+
 std::string CacheBodyChecksum(const std::string& body) {
   std::uint64_t hash = kFnvOffsetBasis;
   HashBytes(&hash, body.data(), body.size());
@@ -487,7 +502,6 @@ std::string ColmapModelFingerprint(const std::filesystem::path& model_path,
   }
   const std::string extension = format == ColmapModelFormat::kBinary ? ".bin" : ".txt";
   std::uint64_t hash = kFnvOffsetBasis;
-  std::array<char, 64 * 1024> buffer;
   for (const std::string name : {"cameras", "images", "points3D", "rigs", "frames"}) {
     const std::string filename = name + extension;
     HashBytes(&hash, filename.data(), filename.size());
@@ -496,16 +510,14 @@ std::string ColmapModelFingerprint(const std::filesystem::path& model_path,
     const bool exists = std::filesystem::exists(path);
     HashBytes(&hash, &exists, sizeof(exists));
     if (optional && !exists) continue;
-    std::ifstream file(path, std::ios::binary);
-    if (!file) throw std::runtime_error("Cannot fingerprint COLMAP model file: " + path.string());
-    const auto size = std::filesystem::file_size(path);
-    HashBytes(&hash, &size, sizeof(size));
-    while (file) {
-      file.read(buffer.data(), buffer.size());
-      HashBytes(&hash, buffer.data(), static_cast<std::size_t>(file.gcount()));
-    }
-    if (!file.eof()) throw std::runtime_error("Failed to fingerprint COLMAP model file: " + path.string());
+    UpdateFileContentHash(path, &hash);
   }
+  return ToHex(hash);
+}
+
+std::string FileContentFingerprint(const std::filesystem::path& path) {
+  std::uint64_t hash = kFnvOffsetBasis;
+  UpdateFileContentHash(path, &hash);
   return ToHex(hash);
 }
 

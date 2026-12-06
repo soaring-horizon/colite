@@ -103,7 +103,8 @@ std::vector<std::pair<std::string, std::string>> RawMatchCacheEntries(
     const SequentialMatcherControllerOptions& options,
     const std::vector<Image>& images,
     const std::string& feature_hash) {
-  return {{"stage", "matches"},
+  std::vector<std::pair<std::string, std::string>> entries{
+          {"stage", "matches"},
           {"algorithm_version", "typed_matcher_v2_transitive"},
           {"feature_hash", feature_hash},
           {"num_images", std::to_string(images.size())},
@@ -146,6 +147,17 @@ std::vector<std::pair<std::string, std::string>> RawMatchCacheEntries(
           {"max_ratio", ToConfigValue(options.max_ratio)},
           {"max_distance", ToConfigValue(options.max_distance)},
           {"mutual_check", options.mutual_check ? "1" : "0"}};
+  if (options.matching_strategy == MatchingStrategy::kVocabTree &&
+      !options.vocab_tree_path.empty()) {
+    entries.emplace_back("vocab_tree_content", FileContentFingerprint(options.vocab_tree_path));
+  }
+  if ((options.matcher_type == FeatureMatcherType::kSiftLightGlue ||
+       options.matcher_type == FeatureMatcherType::kAlikedLightGlue) &&
+      !options.learned_matcher_model_path.empty()) {
+    entries.emplace_back("learned_matcher_model_content",
+                         FileContentFingerprint(options.learned_matcher_model_path));
+  }
+  return entries;
 }
 
 std::vector<std::pair<std::string, std::string>> GeometryCacheEntries(
@@ -223,25 +235,45 @@ SequentialMatcherControllerSummary SequentialMatcherController::Run() const {
   PreparedFeatureMatcherCache prepared_features;
   using Clock = std::chrono::steady_clock;
   auto elapsed = [](Clock::time_point start) { return std::chrono::duration<double>(Clock::now() - start).count(); };
-  const auto load_start = Clock::now();
-  if (options_.matcher_type == FeatureMatcherType::kSiftBruteForce &&
-      options_.matching_strategy != MatchingStrategy::kVocabTree) {
-    // SIFT matching consumes quantized descriptors. Prepare one image at a
-    // time so the entire float workspace and the byte cache never coexist.
-    // Vocabulary retrieval still needs the original descriptor matrices.
-    for (const Image& image : images) {
-      FeatureSet features = ReadWorkspaceFeatureSet(options_.workspace_path, image.id);
-      const auto prepare_start = Clock::now();
-      prepared_features.emplace(image.id, std::make_unique<PreparedFeatureMatcher>(
-          features, options_.matcher_backend));
-      summary.descriptor_preparation_seconds += elapsed(prepare_start);
-      features.descriptors.resize(0, 0);
-      graph.features.emplace(image.id, std::move(features));
+  const std::string feature_hash =
+      CurrentFeatureCacheHash(options_.workspace_path, images);
+  const std::string raw_match_hash =
+      StableConfigHash(RawMatchCacheEntries(options_, images, feature_hash));
+  const std::string geometry_hash =
+      StableConfigHash(GeometryCacheEntries(options_, raw_match_hash));
+  const auto cached_num_pairs = ReadCacheSizeValue(
+      options_.workspace_path, "matches", raw_match_hash, "pairs");
+  const bool geometry_cache_valid = WorkspaceCacheIsValid(
+      options_.workspace_path, "geometry", geometry_hash);
+
+  const bool needs_descriptors = !cached_num_pairs.has_value() ||
+      (!geometry_cache_valid && options_.guided_matching) ||
+      options_.matching_strategy == MatchingStrategy::kTransitive;
+  if (needs_descriptors) {
+    const auto load_start = Clock::now();
+    if (options_.matcher_type == FeatureMatcherType::kSiftBruteForce &&
+        options_.matching_strategy != MatchingStrategy::kVocabTree) {
+      // SIFT matching consumes quantized descriptors. Prepare one image at a
+      // time so the entire float workspace and the byte cache never coexist.
+      // Vocabulary retrieval still needs the original descriptor matrices.
+      for (const Image& image : images) {
+        FeatureSet features = ReadWorkspaceFeatureSet(options_.workspace_path, image.id);
+        const auto prepare_start = Clock::now();
+        prepared_features.emplace(image.id, std::make_unique<PreparedFeatureMatcher>(
+            features, options_.matcher_backend));
+        summary.descriptor_preparation_seconds += elapsed(prepare_start);
+        features.descriptors.resize(0, 0);
+        graph.features.emplace(image.id, std::move(features));
+      }
+    } else {
+      ReadWorkspaceFeatureSets(options_.workspace_path, &graph);
     }
-  } else {
-    ReadWorkspaceFeatureSets(options_.workspace_path, &graph);
+    summary.feature_loading_seconds = elapsed(load_start) - summary.descriptor_preparation_seconds;
+  } else if (!geometry_cache_valid) {
+    const auto load_start = Clock::now();
+    ReadWorkspaceFeatureSets(options_.workspace_path, &graph, WorkspaceFeatureLoading::kDeferredDescriptors);
+    summary.feature_loading_seconds = elapsed(load_start);
   }
-  summary.feature_loading_seconds = elapsed(load_start) - summary.descriptor_preparation_seconds;
   if (options_.matching_strategy == MatchingStrategy::kTransitive) {
     ReadWorkspaceMatches(options_.workspace_path, &graph);
     ReadWorkspaceVerifiedGeometries(options_.workspace_path, &graph);
@@ -253,15 +285,6 @@ SequentialMatcherControllerSummary SequentialMatcherController::Run() const {
   matching_options.max_ratio = options_.max_ratio;
   matching_options.max_distance = options_.max_distance;
   matching_options.mutual_check = options_.mutual_check;
-
-  const std::string feature_hash =
-      CurrentFeatureCacheHash(options_.workspace_path, images);
-  const std::string raw_match_hash =
-      StableConfigHash(RawMatchCacheEntries(options_, images, feature_hash));
-  const std::string geometry_hash =
-      StableConfigHash(GeometryCacheEntries(options_, raw_match_hash));
-  const bool geometry_cache_valid = WorkspaceCacheIsValid(
-      options_.workspace_path, "geometry", geometry_hash);
 
   std::map<ImageId, Camera> cameras_by_image;
   for (const Image& image : images) {
@@ -295,8 +318,7 @@ SequentialMatcherControllerSummary SequentialMatcherController::Run() const {
   pair_options.transitive_max_num_neighbors =
       options_.transitive_max_num_neighbors;
 
-  if (const auto cached_num_pairs = ReadCacheSizeValue(
-          options_.workspace_path, "matches", raw_match_hash, "pairs")) {
+  if (cached_num_pairs) {
     ReadWorkspaceMatches(options_.workspace_path, &graph);
     summary.num_pairs = *cached_num_pairs;
     summary.raw_match_cache_hit = true;
