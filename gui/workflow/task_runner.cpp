@@ -12,6 +12,7 @@
 #include <QFutureWatcher>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QRegularExpression>
 #include <QSaveFile>
 #include <QSet>
 #include <QStandardPaths>
@@ -91,8 +92,10 @@ TaskRunner::TaskRunner(QObject* parent) : QObject(parent) {
   elapsedTimer_.setInterval(1000);
   connect(&elapsedTimer_, &QTimer::timeout, this, &TaskRunner::progressChanged);
   connect(this, &TaskRunner::changed, this, [this] {
-    if (persistState_ && !resultPath_.isEmpty() && !persistResult() && busy())
+    if (persistState_ && !resultPath_.isEmpty() && !persistResult() && busy()) {
+      persistState_ = false;
       fail(QString::fromUtf8("无法保存任务状态；任务已停止。"));
+    }
   });
   heartbeat_.setInterval(1000);
   connect(&heartbeat_, &QTimer::timeout, this, [this] {
@@ -105,12 +108,17 @@ TaskRunner::TaskRunner(QObject* parent) : QObject(parent) {
 }
 TaskRunner::~TaskRunner() {
   if (busy() || (process_ && process_->state() != QProcess::NotRunning)) {
+    state_ = State::Aborting;
     writeControl("abort");
     if (process_) {
       if (project_.backendMode != "wsl")
         static_cast<OwnedProcess*>(process_)->killOwned();
       process_->waitForFinished(1500);
     }
+  }
+  if (validator_) {
+    cancelValidation_.store(true);
+    validator_->waitForFinished();
   }
 }
 bool TaskRunner::busy() const {
@@ -164,9 +172,7 @@ void TaskRunner::start(const Project& project, const QVector<TaskStep>& plan,
   if (busy() || plan.isEmpty() ||
       (process_ && process_->state() != QProcess::NotRunning))
     return;
-  ++generation_;
   clock_.start(); elapsed_ = 0; elapsedTimer_.start();
-  validating_ = false;
   project_ = project;
   if (project_.backendMode == "native") {
     if (project_.backend.isEmpty()) {
@@ -336,17 +342,19 @@ void TaskRunner::advance() {
                   .arg(code).arg(logPath_, tail.right(3000)));
               return;
             }
-            validating_ = true;
-            emit changed();
-            const int token = generation_;
+            cancelValidation_.store(false);
             const auto validate = steps_[index_].validate;
             auto* watcher = new QFutureWatcher<QString>(this);
+            validator_ = watcher;
             connect(watcher, &QFutureWatcher<QString>::finished, this,
-                    [this, watcher, token] {
+                    [this, watcher] {
                       const auto error = watcher->result();
+                      validator_ = nullptr;
                       watcher->deleteLater();
-                      if (token != generation_ || !busy()) return;
-                      validating_ = false;
+                      if (!lastError_.isEmpty()) {
+                        end(State::Failed);
+                        return;
+                      }
                       if (state_ == State::Aborting) {
                         end(State::Aborted);
                         return;
@@ -364,18 +372,28 @@ void TaskRunner::advance() {
                       emit changed();
                       advance();
                     });
-            watcher->setFuture(QtConcurrent::run([validate] {
+            watcher->setFuture(QtConcurrent::run([this, validate] {
               try {
-                if (validate) validate();
+                if (validate) validate([this] { return cancelValidation_.load(); });
                 return QString();
               } catch (const std::exception& e) {
                 return QString::fromUtf8(e.what());
+              } catch (...) {
+                return QString::fromUtf8("未知的产物检查错误");
               }
             }));
+            emit changed();
           });
   emit output(QString::fromUtf8("开始：") + title() + "\n");
   auto arguments = steps_[index_].arguments;
   if (project_.backendMode == "wsl") {
+    static const QRegularExpression distributionName(
+        QStringLiteral("\\A[^-\\p{Cc}][^\\p{Cc}]*\\z"));
+    if (project_.distribution.trimmed().isEmpty() ||
+        !distributionName.match(project_.distribution).hasMatch()) {
+      fail(tr("无效的 WSL 发行版名称。"));
+      return;
+    }
     if (!QFileInfo::exists(bridge_)) {
       fail("Missing installed worker_bridge.py");
       return;
@@ -461,8 +479,11 @@ void TaskRunner::abort() {
       deadline_.start(10000);
     else
       static_cast<OwnedProcess*>(process_)->killOwned();
-  } else if (!validating_)
+  } else if (validator_) {
+    cancelValidation_.store(true);
+  } else {
     end(State::Aborted);
+  }
   emit changed();
 }
 void TaskRunner::fail(const QString& error) {
@@ -479,13 +500,16 @@ void TaskRunner::fail(const QString& error) {
     else
       deadline_.start(10000);
   }
+  if (validator_) {
+    cancelValidation_.store(true);
+    return;
+  }
   end(State::Failed);
 }
 void TaskRunner::end(State state) {
   elapsed_ = clock_.isValid() ? clock_.elapsed() : 0;
   elapsedTimer_.stop();
   state_ = state;
-  validating_ = false;
   heartbeat_.stop();
   if (!process_ || process_->state() == QProcess::NotRunning) deadline_.stop();
   log_.close();
@@ -503,7 +527,7 @@ bool TaskRunner::persistResult() const {
       {"project", project_.file}, {"project_id", project_.id}, {"backend", project_.backend},
       {"backend_mode", project_.backendMode}, {"started_at", startedAt_},
       {"updated_at", QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs)},
-      {"completed", index_}, {"total", steps_.size()}, {"validating", validating_},
+      {"completed", index_}, {"total", steps_.size()}, {"validating", validating()},
       {"elapsed_ms", double(elapsedMilliseconds())},
       {"process_id", process_ ? double(process_->processId()) : 0.0},
       {"log", logPath_}, {"error", lastError_}};
@@ -513,7 +537,6 @@ bool TaskRunner::persistResult() const {
 }
 bool TaskRunner::restoreHistory(const Project& project) {
   if (busy() || (process_ && process_->state() != QProcess::NotRunning)) return false;
-  ++generation_;
   persistState_ = false;
   elapsedTimer_.stop(); clock_.invalidate(); elapsed_ = 0;
   progressDone_ = progressTotal_ = 0; progressPhase_.clear(); progressDetail_.clear();
@@ -521,7 +544,6 @@ bool TaskRunner::restoreHistory(const Project& project) {
   steps_.clear();
   index_ = 0;
   state_ = State::Idle;
-  validating_ = false;
   resultPath_.clear();
   control_.clear();
   logPath_.clear();

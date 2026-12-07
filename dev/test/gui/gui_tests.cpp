@@ -591,24 +591,24 @@ class GuiContracts : public QObject {
           {"fusion",
            {"stereo_fusion", "--workspace_path", dense, "--output_path", fused,
             "--StereoFusion.min_num_pixels", "2", "--resume"},
-           [fused] {
-             if (readScene(fused).points.isEmpty())
+           [fused](const ValidationCancelled& cancelled) {
+             if (!validateScene(fused, cancelled).points)
                throw std::runtime_error("Empty fused cloud");
            }});
       steps.push_back({"surface",
                        {"poisson_mesher", "--input_path", fused,
                         "--output_path", mesh, "--PoissonMeshing.depth", "6",
                         "--PoissonMeshing.trim", "0", "--resume"},
-                       [mesh] {
-                         if (readScene(mesh).triangles.isEmpty())
+                       [mesh](const ValidationCancelled& cancelled) {
+                         if (!validateScene(mesh, cancelled).triangles)
                            throw std::runtime_error("Empty mesh");
                        }});
       steps.push_back(
           {"texture",
            {"mesh_texturer", "--workspace_path", dense, "--input_path", mesh,
             "--output_path", textured, "--resume"},
-           [textured] {
-             if (readScene(QDir(textured).filePath("mesh.ply"))
+           [textured](const ValidationCancelled& cancelled) {
+             if (validateScene(QDir(textured).filePath("mesh.ply"), cancelled)
                      .texture.isEmpty())
                throw std::runtime_error("Missing texture metadata");
            }});
@@ -745,8 +745,10 @@ class GuiContracts : public QObject {
     TaskRunner runner;
     int validated = 0;
     QVector<TaskStep> steps = {
-        {"first", {"--fixture-worker", "ok"}, [&] { ++validated; }, 4},
-        {"second", {"--fixture-worker", "ok"}, [&] { ++validated; }, 5}};
+        {"first", {"--fixture-worker", "ok"},
+         [&](const ValidationCancelled&) { ++validated; }, 4},
+        {"second", {"--fixture-worker", "ok"},
+         [&](const ValidationCancelled&) { ++validated; }, 5}};
     runner.start(project, steps, {});
     QCOMPARE(runner.currentStage(), 4); QVERIFY(runner.containsStage(5));
     QVERIFY(!runner.completedStage(4));
@@ -814,28 +816,48 @@ class GuiContracts : public QObject {
     contender.start(project, {{"released", {"--fixture-worker", "ok"}, {}}}, {});
     QTRY_COMPARE_WITH_TIMEOUT(int(contender.state()), int(TaskRunner::State::Succeeded), 5000);
   }
-  void abortDuringValidationKeepsOutputsOwned() {
+  void interruptionDuringValidationKeepsOutputsOwned_data() {
+    QTest::addColumn<bool>("stateWriteFailure");
+    QTest::newRow("abort") << false;
+    QTest::newRow("failed-state-write") << true;
+  }
+  void interruptionDuringValidationKeepsOutputsOwned() {
+    QFETCH(bool, stateWriteFailure);
     QTemporaryDir dir;
     Project project;
     project.file = dir.filePath("validation.colite.json");
     project.workspace = dir.filePath("shared outputs");
     project.backend = QCoreApplication::applicationFilePath();
     QSemaphore entered, release;
+    std::atomic<bool> observedCancellation{false};
     TaskRunner owner, contender;
-    owner.start(project, {{"validate", {"--fixture-worker", "ok"}, [&] {
-      entered.release();
-      release.acquire();
-    }}, {"must not run", {"--fixture-worker", "fail"}, {}}}, {});
+    owner.start(project, {{"validate", {"--fixture-worker", "ok"},
+        [&](const ValidationCancelled& cancelled) {
+          entered.release();
+          release.tryAcquire(1, 10000);
+          observedCancellation.store(cancelled());
+        }}, {"must not run", {"--fixture-worker", "fail"}, {}}}, {});
     QTRY_VERIFY_WITH_TIMEOUT(entered.available() > 0, 5000);
-    owner.abort();
+    if (stateWriteFailure) {
+      QVERIFY(QFile::remove(owner.resultPath()));
+      QVERIFY(QDir().mkdir(owner.resultPath()));
+      owner.pauseOrResume();
+    } else {
+      owner.abort();
+    }
     const bool stillOwned = owner.busy();
     contender.start(project, {{"conflict", {"--fixture-worker", "ok"}, {}}}, {});
     const bool blocked = contender.state() == TaskRunner::State::Failed;
     release.release();
     QVERIFY(stillOwned);
     QVERIFY(blocked);
-    QTRY_COMPARE_WITH_TIMEOUT(int(owner.state()), int(TaskRunner::State::Aborted), 5000);
+    const auto terminal = stateWriteFailure ? TaskRunner::State::Failed
+                                            : TaskRunner::State::Aborted;
+    QTRY_COMPARE_WITH_TIMEOUT(int(owner.state()), int(terminal), 5000);
     QCOMPARE(owner.completed(), 0);
+    QVERIFY(observedCancellation.load());
+    contender.start(project, {{"released", {"--fixture-worker", "ok"}, {}}}, {});
+    QTRY_COMPARE_WITH_TIMEOUT(int(contender.state()), int(TaskRunner::State::Succeeded), 5000);
   }
 };
 int main(int argc, char** argv) {

@@ -87,7 +87,7 @@ QVector<TaskStep> cliSteps(const Project& project, const Workflow& workflow) {
   };
   int currentStage = 0;
   auto add = [&](const QString& title, QStringList args,
-                 std::function<void()> validate) {
+                 std::function<void(const ValidationCancelled&)> validate) {
     steps.push_back({title, args, std::move(validate), currentStage});
   };
   QStringList cameraArgs{
@@ -119,14 +119,14 @@ QVector<TaskStep> cliSteps(const Project& project, const Workflow& workflow) {
                         : p.parameters["device"].toString() == "cuda" ? "cuda_vlfeat" : "auto"}
                 : p.parameters["learned_extraction_device"].toString() == "auto" ? QStringList{} :
                     QStringList{"--FeatureExtraction.use_gpu", p.parameters["learned_extraction_device"].toString() == "cpu" ? "0" : "1"}),
-          [p] {
+          [p](const ValidationCancelled& cancelled) {
             const auto w = Workspace::read(p);
             if (w.images.isEmpty())
               throw std::runtime_error("No extracted images");
             for (const auto& i : w.images) {
               ensureFile(
                   QDir(w.root).filePath(QString("features/%1.bin").arg(i.id)));
-              w.features(i.id);
+              w.features(i.id, cancelled);
             }
           });
     if (stage == 2)
@@ -142,7 +142,7 @@ QVector<TaskStep> cliSteps(const Project& project, const Workflow& workflow) {
                   p.parameters[p.parameters["matching_method"].toString() == "lightglue" ? "learned_matching_device" : "device"].toString("auto") == "cpu"
                    ? QStringList{"--FeatureMatching.use_gpu", "0"}
                    : p.parameters[p.parameters["matching_method"].toString() == "lightglue" ? "learned_matching_device" : "device"].toString() == "cuda" ? QStringList{"--FeatureMatching.use_gpu", "1"} : QStringList{}),
-          [p] {
+          [p](const ValidationCancelled&) {
             ensureFile(QDir(p.workspace).filePath("matches/raw_matches.tsv"));
             ensureFile(
                 QDir(p.workspace).filePath("matches/verified_matches.tsv"));
@@ -152,16 +152,16 @@ QVector<TaskStep> cliSteps(const Project& project, const Workflow& workflow) {
           QStringList{"mapper", "--Colite.workspace_path", p.workspace,
                       "--image_path", p.imageRoot} +
               params("Mapper.") + params("GlobalMapper.") + QStringList{"--Colite.mapper", p.parameters["mapper_method"].toString()},
-          [p] {
-            if (!validateScene(QDir(p.workspace).filePath("sparse")).points)
+          [p](const ValidationCancelled& cancelled) {
+            if (!validateScene(QDir(p.workspace).filePath("sparse"), cancelled).points)
               throw std::runtime_error("Sparse model has no points");
           });
     if (stage == 3 && exportSparse)
       add(tr("导出稀疏主模型"),
           {"model_converter", "--input_path", cachedSparse,
            "--output_path", p.sparse, "--output_type", "both"},
-          [p] {
-            if (!validateScene(p.sparse).points)
+          [p](const ValidationCancelled& cancelled) {
+            if (!validateScene(p.sparse, cancelled).points)
               throw std::runtime_error("Exported sparse model has no points");
           });
     const QStringList resume = p.parameters["resume"].toBool(true)
@@ -185,7 +185,7 @@ QVector<TaskStep> cliSteps(const Project& project, const Workflow& workflow) {
                       "--image_path", p.imageRoot, "--output_path", p.dense} +
               params("Undistortion.") +
               resume,
-          [p] {
+          [p](const ValidationCancelled&) {
             ensureFile(QDir(p.dense).filePath("stereo/patch-match.cfg"));
           });
       add(tr("PatchMatch Stereo"),
@@ -193,7 +193,7 @@ QVector<TaskStep> cliSteps(const Project& project, const Workflow& workflow) {
               stereoParams +
                QStringList{"--Colite.patch_match_backend", backend} +
               resume,
-          [p] {
+          [p](const ValidationCancelled&) {
             ensureFile(QDir(p.dense).filePath(".colite/photometric_cache.txt"));
           });
       add(tr("点云融合"),
@@ -202,8 +202,8 @@ QVector<TaskStep> cliSteps(const Project& project, const Workflow& workflow) {
                       "--input_type", geometric ? "geometric" : "photometric"} +
               params("StereoFusion.") +
               resume,
-          [p] {
-            if (!validateScene(QDir(p.dense).filePath("fused.ply")).points)
+          [p](const ValidationCancelled& cancelled) {
+            if (!validateScene(QDir(p.dense).filePath("fused.ply"), cancelled).points)
               throw std::runtime_error("Fused cloud is empty");
           });
     }
@@ -215,12 +215,15 @@ QVector<TaskStep> cliSteps(const Project& project, const Workflow& workflow) {
           (delaunay ? QStringList{"delaunay_mesher", "--input_path", p.dense, "--input_type", "dense", "--output_path", rawMesh}
                     : QStringList{"poisson_mesher", "--input_path", QDir(p.dense).filePath("fused.ply"), "--output_path", rawMesh}) +
               (delaunay ? params("DelaunayMeshing.") : params("PoissonMeshing.")) + resume,
-          [rawMesh] {
-            if (!validateScene(rawMesh).triangles)
+          [rawMesh](const ValidationCancelled& cancelled) {
+            if (!validateScene(rawMesh, cancelled).triangles)
               throw std::runtime_error("Mesh has no triangles");
           });
       if (simplify) add(tr("网格简化"), QStringList{"mesh_simplifier", "--input_path", rawMesh, "--output_path", p.mesh} + params("MeshSimplification.") + resume,
-          [p] { if (!validateScene(p.mesh).triangles) throw std::runtime_error("Simplified mesh has no triangles"); });
+          [p](const ValidationCancelled& cancelled) {
+            if (!validateScene(p.mesh, cancelled).triangles)
+              throw std::runtime_error("Simplified mesh has no triangles");
+          });
     }
     if (stage == 6) {
       const auto output = QFileInfo(p.mesh).dir().filePath("textured");
@@ -228,8 +231,8 @@ QVector<TaskStep> cliSteps(const Project& project, const Workflow& workflow) {
           QStringList{"mesh_texturer", "--workspace_path", p.dense,
                       "--input_path", p.mesh, "--output_path", output} +
               params("MeshTextureMapping.") + params("Colite.texture_") + resume,
-          [output] {
-            const auto result = validateScene(QDir(output).filePath("mesh.ply"));
+          [output](const ValidationCancelled& cancelled) {
+            const auto result = validateScene(QDir(output).filePath("mesh.ply"), cancelled);
             if (!result.triangles || result.texture.isEmpty())
               throw std::runtime_error("Textured mesh lacks triangles or texture reference");
           });

@@ -10,6 +10,14 @@
 
 namespace colite::gui {
 namespace {
+constexpr png_uint_32 kMaxTextureSide = 65536;
+constexpr quint64 kMaxTexturePixels = 32768ULL * 32768;
+
+bool withinTextureBudget(qint64 width, qint64 height) {
+  return width > 0 && height > 0 && width <= kMaxTextureSide &&
+         height <= kMaxTextureSide && quint64(width) * quint64(height) <= kMaxTexturePixels;
+}
+
 struct PngReader {
   QFile file;
   png_structp png = nullptr;
@@ -36,9 +44,13 @@ bool decodePng(PngReader* reader) {
       png_error(png, "Truncated texture");
   });
   png_set_crc_action(reader->png, PNG_CRC_ERROR_QUIT, PNG_CRC_ERROR_QUIT);
+#ifdef PNG_SET_USER_LIMITS_SUPPORTED
+  png_set_user_limits(reader->png, kMaxTextureSide, kMaxTextureSide);
+#endif
   png_read_info(reader->png, reader->info);
   const auto width = png_get_image_width(reader->png, reader->info);
   const auto height = png_get_image_height(reader->png, reader->info);
+  if (!withinTextureBudget(width, height)) return false;
   if (reader->previewSize.isValid()) {
     if (reader->previewSize.width() > int(width) || reader->previewSize.height() > int(height))
       return false;
@@ -88,6 +100,7 @@ void readPng(PngReader& reader) {
 }
 }
 void validateTexture(const QString& path, const std::function<bool()>& cancelled) {
+  if (cancelled && cancelled()) throw std::runtime_error("Texture validation cancelled");
   // Generated atlases are PNG. Decode one scanline at a time, including every
   // interlace pass and CRC, rather than allocating the full-resolution atlas.
   PngReader reader;
@@ -98,7 +111,8 @@ void validateTexture(const QString& path, const std::function<bool()>& cancelled
   if (reader.file.peek(8) != QByteArray::fromHex("89504e470d0a1a0a")) {
     QImageReader image(path);
     const auto size = image.size();
-    if (!size.isValid()) throw std::runtime_error("Invalid texture image");
+    if (!withinTextureBudget(size.width(), size.height()))
+      throw std::runtime_error("Invalid texture dimensions");
     image.setScaledSize(size.scaled(1024, 1024, Qt::KeepAspectRatio));
     if (image.read().isNull()) throw std::runtime_error("Cannot decode texture image");
     return;
@@ -109,7 +123,9 @@ void validateTexture(const QString& path, const std::function<bool()>& cancelled
 QImage readTexturePreview(const QString& path, const std::function<bool()>& cancelled) {
   QImageReader image(path);
   const auto size = image.size();
-  if (!size.isValid() || size.isEmpty()) throw std::runtime_error("Invalid texture image");
+  if (!withinTextureBudget(size.width(), size.height()))
+    throw std::runtime_error("Invalid texture dimensions");
+  if (cancelled && cancelled()) throw std::runtime_error("Texture preview cancelled");
   const auto target = size.boundedTo(size.scaled(4096, 4096, Qt::KeepAspectRatio).expandedTo(QSize(1, 1)));
   constexpr qint64 kMaxDirectDecodePixels = 128LL * 1024 * 1024;
   if (qint64(size.width()) * size.height() > kMaxDirectDecodePixels) {

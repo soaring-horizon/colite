@@ -150,15 +150,21 @@ void SceneView::draw(QOpenGLBuffer& buffer, int count, GLenum primitive,
   shader_->setAttributeBuffer("uv", GL_FLOAT, 6 * sizeof(float), 2, size);
   shader_->setUniformValue("textured", textured);
   shader_->setUniformValue("tex", 0);
-  if (textured) gpu_->texture->bind();
+  if (textured) gpu_->texture->bind(0);
   glDrawArrays(primitive, 0, count);
-  if (textured) gpu_->texture->release();
+  if (textured) gpu_->texture->release(0);
   shader_->disableAttributeArray("pos");
   shader_->disableAttributeArray("color");
   shader_->disableAttributeArray("uv");
   buffer.release();
 }
 void SceneView::paintGL() {
+  QPainter painter(this);
+  painter.beginNativePainting();
+  glDisable(GL_BLEND);
+  glDisable(GL_SCISSOR_TEST);
+  glDisable(GL_CULL_FACE);
+  glDepthMask(GL_TRUE);
   glClearColor(247 / 255.f, 249 / 255.f, 248 / 255.f, 1);
   glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
   if (error_.isEmpty() && shader_ && shader_->isLinked()) {
@@ -198,11 +204,12 @@ void SceneView::paintGL() {
     shader_->setUniformValue("mvp", matrix());
     if (grid_) draw(gridBuffer_, gridVertices_.size(), GL_LINES);
     const bool preview = !surface_ && settle_.isActive() && !scene_.navigationPoints.isEmpty();
-    if (layerVisible_ && preview && cloud_)
-      draw(gpu_->navigation, scene_.navigationPoints.size(), GL_POINTS);
-    if (layerVisible_ && !preview && cloud_ && !surface_) {
-      if (!context()->isOpenGLES()) glPointSize(2.2f);
-      draw(gpu_->points, scene_.points.size(), GL_POINTS);
+    if (layerVisible_ && cloud_ && !surface_) {
+      if (!context()->isOpenGLES()) glPointSize(2.2f * devicePixelRatioF());
+      if (preview)
+        draw(gpu_->navigation, scene_.navigationPoints.size(), GL_POINTS);
+      else
+        draw(gpu_->points, scene_.points.size(), GL_POINTS);
     }
     if (layerVisible_ && surface_)
       draw(gpu_->triangles, scene_.triangles.size(), GL_TRIANGLES, bool(gpu_->texture));
@@ -210,7 +217,7 @@ void SceneView::paintGL() {
     shader_->release();
     glDisable(GL_DEPTH_TEST);
   }
-  QPainter painter(this);
+  painter.endNativePainting();
   painter.setPen(QColor("#365463"));
   painter.drawText(16, 25,
                    scene_.source.isEmpty()
