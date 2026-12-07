@@ -164,6 +164,32 @@ TEST(TwoViewGeometryVerifierTest, FundamentalFitRejectsDistractorsAndIsRepeatabl
     EXPECT_EQ(geometry.inlier_matches[i].idx1, repeat.inlier_matches[i].idx1);
     EXPECT_EQ(geometry.inlier_matches[i].idx2, repeat.inlier_matches[i].idx2);
   }
+
+  const double support = static_cast<double>(geometry.inlier_matches.size()) /
+                         matches.size();
+  for (const bool force_homography : {false, true}) {
+    auto strict = options;
+    strict.force_H_use = force_homography;
+    if (force_homography) strict.min_num_inliers = 4;
+    const auto selected = EstimateTwoViewGeometry(
+        camera, features1, camera, features2, matches, strict);
+    ASSERT_TRUE(selected.HasUsableCorrespondences());
+    const double ratio = force_homography
+        ? static_cast<double>(selected.inlier_matches.size()) / matches.size()
+        : support;
+    strict.min_verified_inlier_ratio = ratio;
+    const auto accepted = EstimateTwoViewGeometry(
+        camera, features1, camera, features2, matches, strict);
+    EXPECT_EQ(accepted.type, selected.type);
+    EXPECT_EQ(accepted.inlier_matches.size(), selected.inlier_matches.size());
+
+    strict.min_verified_inlier_ratio = std::nextafter(ratio, 1.0);
+    const auto rejected = EstimateTwoViewGeometry(
+        camera, features1, camera, features2, matches, strict);
+    EXPECT_EQ(rejected.type, TwoViewGeometry::Type::kDegenerate);
+    EXPECT_TRUE(rejected.inlier_matches.empty());
+    EXPECT_FALSE(rejected.F || rejected.E || rejected.H || rejected.cam2_from_cam1);
+  }
 }
 
 TEST(TwoViewGeometryVerifierTest, ClassifiesPlanarSceneAsHomography) {

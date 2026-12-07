@@ -142,6 +142,7 @@ $COLITE sequential_matcher --Colite.workspace_path "$OUT/workspace" \
 | `FeatureMatching.guided_matching` | matcher 与 recon_sfm 统一默认 false；SIFT BF重搜索按E/F/H分派，E使用去畸变归一化坐标，H使用前向像素传递门限 |
 | `TwoViewGeometry.max_error`、`min_num_inliers`、`confidence`、`max_num_trials` | 4 px / 15 / 0.999 / 10000；min_num_inliers≥0，confidence∈[0,1]，max_num_trials≥100 |
 | `TwoViewGeometry.min_inlier_ratio`、`random_seed` | 0.25 / -1；前者是 RANSAC 试验预算先验，不是最终内点比例门槛；-1 随机，非负值固定种子 |
+| `TwoViewGeometry.min_verified_inlier_ratio` | 0；启用后按参与估计的匹配数验收选定 E/F/H 的最终内点比例，引导替换也须达到门槛。在对照 COLMAP 4.2.1 时使用对应的 `TwoViewGeometry.min_inlier_ratio`，并单独记录两端的试验预算。 |
 | `TwoViewGeometry.compute_relative_pose` | false；默认匹配不保存位姿/视差，由 mapper 按需恢复；true 时匹配阶段恢复 |
 | `TwoViewGeometry.detect_watermark`、`watermark_detection_max_error` | true / 4 px；检测边缘区域的平移模型，标为 WATERMARK 并排除建图 |
 | `TwoViewGeometry.filter_stationary_matches`、`stationary_matches_max_error` | false / 4 px；启用时在几何验证前移除位移≤门限的对应关系 |

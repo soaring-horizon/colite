@@ -714,7 +714,8 @@ bool DetectWatermark(const Camera& camera1, const Camera& camera2,
 void TwoViewGeometryOptions::Check() const {
   const auto ratio = [](double value) { return std::isfinite(value) && value >= 0 && value <= 1; };
   if (min_num_inliers < 0 || min_num_iterations < 0 || max_num_iterations < min_num_iterations ||
-      !ratio(confidence) || !ratio(min_inlier_ratio) || !ratio(min_E_F_inlier_ratio) ||
+      !ratio(confidence) || !ratio(min_inlier_ratio) || !ratio(min_verified_inlier_ratio) ||
+      !ratio(min_E_F_inlier_ratio) ||
       !ratio(max_H_inlier_ratio) || !ratio(watermark_min_inlier_ratio) || !ratio(watermark_border_size) ||
       random_seed < -1 || !std::isfinite(max_error_px) || max_error_px <= 0 ||
       !std::isfinite(watermark_detection_max_error) || watermark_detection_max_error <= 0 ||
@@ -840,6 +841,12 @@ TwoViewGeometry EstimateTwoViewGeometry(
   } else {
     geometry.type = TwoViewGeometry::Type::kDegenerate; return geometry;
   }
+  if (InlierRatio(inliers->size(), points.matches.size()) <
+      options.min_verified_inlier_ratio) {
+    geometry = {};
+    geometry.type = TwoViewGeometry::Type::kDegenerate;
+    return geometry;
+  }
   geometry.inlier_matches = MatchesFromInlierIndices(points.matches, *inliers);
   if (options.detect_watermark && DetectWatermark(camera1, camera2, features1, features2, geometry.inlier_matches, options)) {
     geometry.type = TwoViewGeometry::Type::kWatermark;
@@ -873,7 +880,8 @@ bool TryUpdateGuidedMatches(
   const double old_ratio =
       old_count / static_cast<double>(std::max(old_count, old_raw_match_count));
   const double new_ratio = guided_matches.size() / static_cast<double>(guided_raw_count);
-  if (new_ratio + 1e-12 < old_ratio ||
+  if (new_ratio < options.min_verified_inlier_ratio ||
+      new_ratio + 1e-12 < old_ratio ||
       (options.detect_watermark &&
        DetectWatermark(camera1, camera2, features1, features2, guided_matches, options))) {
     return false;

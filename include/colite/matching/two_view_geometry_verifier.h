@@ -20,6 +20,9 @@ struct TwoViewGeometryOptions {
   double confidence = 0.999;
   // RANSAC prior for the trial budget, not an acceptance threshold.
   double min_inlier_ratio = 0.25;
+  // Minimum support of the selected model among the matches it was fit to.
+  // Zero keeps acceptance based on the absolute inlier count.
+  double min_verified_inlier_ratio = 0.0;
   int random_seed = -1;
 
   // 内部 RANSAC 最大迭代次数。

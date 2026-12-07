@@ -413,6 +413,7 @@ inline bool ApplySfmGeometryOption(const std::string& name,
   if (name == "--TwoViewGeometry.max_error") options->max_error_px = SfmDouble(value);
   else if (name == "--TwoViewGeometry.confidence") options->confidence = SfmDouble(value);
   else if (name == "--TwoViewGeometry.min_inlier_ratio") options->min_inlier_ratio = SfmDouble(value);
+  else if (name == "--TwoViewGeometry.min_verified_inlier_ratio") options->min_verified_inlier_ratio = SfmDouble(value);
   else if (name == "--TwoViewGeometry.min_num_inliers") options->min_num_inliers = SfmInt(value);
   else if (name == "--TwoViewGeometry.max_num_trials") options->max_num_iterations = SfmInt(value);
   else if (name == "--TwoViewGeometry.random_seed") options->random_seed = SfmInt(value);
@@ -441,6 +442,9 @@ inline std::string SfmGeometryKey(const TwoViewGeometryOptions& options) {
          << options.multiple_ignore_watermark << ',' << options.watermark_min_inlier_ratio << ','
          << options.watermark_border_size << ',' << options.watermark_detection_max_error << ','
          << options.filter_stationary_matches << ',' << options.stationary_matches_max_error << ',' << options.force_H_use;
+  if (options.min_verified_inlier_ratio > 0.0) {
+    stream << ",min_verified_inlier_ratio=" << options.min_verified_inlier_ratio;
+  }
   return stream.str();
 }
 

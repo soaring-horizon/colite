@@ -205,6 +205,7 @@ inline void PrintSfmOptionsHelp(std::ostream& out, SfmOptionScope scope) {
         << "  --TwoViewGeometry.confidence <probability>\n"
         << "  --TwoViewGeometry.max_num_trials <n> Default 10000 (>=100).\n"
         << "  --TwoViewGeometry.min_inlier_ratio <0..1> RANSAC trial prior; default 0.25.\n"
+        << "  --TwoViewGeometry.min_verified_inlier_ratio <0..1> Final model support; default 0 (disabled).\n"
         << "  --TwoViewGeometry.random_seed <-1|nonnegative> Default -1 (random).\n"
         << "  --TwoViewGeometry.compute_relative_pose <0|1> Default 0; mapper recovers on demand.\n"
         << "  --TwoViewGeometry.detect_watermark <0|1> Default 1.\n"

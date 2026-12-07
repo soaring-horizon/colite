@@ -308,6 +308,10 @@ TEST_P(ReconSfmRawCacheTest, SeparatesRawGeometryAndRepairsDamagedCheckpoints) {
   flags(run(), true, false);
   EXPECT_EQ(ReadTextFile(raw_file), raw);
   EXPECT_EQ(std::filesystem::last_write_time(raw_file), raw_time);
+  options.two_view_geometry.min_verified_inlier_ratio = 0.5;
+  flags(run(), true, false);
+  EXPECT_EQ(ReadTextFile(raw_file), raw);
+  EXPECT_EQ(std::filesystem::last_write_time(raw_file), raw_time);
   options.max_ratio = .7;
   flags(run(), false, false);
   { std::ofstream truncated(raw_file); truncated << "# incomplete\n"; }
