@@ -12,6 +12,8 @@
 #include "colite/exe/recon_sfm.h"
 #include "colite/exe/recon_mvs.h"
 #include "colite/controllers/sfm_options.h"
+#include "colite/core/version.h"
+#include "colite/exe/sfm_options.h"
 #include "colite/features/feature_mask.h"
 #include "colite/features/sift_extractor.h"
 #include "colite/exe/stage.h"
@@ -77,21 +79,20 @@ void AppendTextureOptions(const std::map<std::string, std::string>& values,
 int RunReconAuto(const std::vector<std::string>& raw_args,
                  std::ostream& out, std::ostream& err) {
   try {
-    const auto args = NormalizeMvsArguments(raw_args);
+    const auto args = NormalizeSfmArguments(raw_args, SfmOptionScope::kModel);
     std::map<std::string, std::string> values;
     StageOptions stage;
     bool help = false;
+    bool version = false;
     for (std::size_t i = 1; i < args.size(); ++i) {
-      if (args[i] == "--help" || args[i] == "-h") help = true;
+      if (args[i] == "--help") help = true;
+      else if (args[i] == "--version") version = true;
       else if (args[i] == "--resume") stage.resume = true;
       else if (args[i] == "--force") stage.force = true;
       else if (args[i] == "--dry_run") stage.dry_run = true;
       else {
         const std::string option = args[i];
-        if (option.rfind("--", 0) != 0 || ++i >= args.size()) {
-          throw std::invalid_argument("Expected --option value");
-        }
-        values[option] = args[i];
+        values[option] = args[++i];
       }
     }
     if (help) {
@@ -104,7 +105,12 @@ int RunReconAuto(const std::vector<std::string>& raw_args,
              "[--sfm.ImageReader.camera_params CSV] "
              "[--sfm.ImageReader.single_camera 0|1] "
              "[--sfm.<option> value] [--mvs.<option> value] "
-             "[--resume|--force] [--dry_run]\n";
+             "[--resume|--force] [--dry_run]\n"
+             "       recon_auto --version\n";
+      return 0;
+    }
+    if (version) {
+      out << colite::Version() << "\n";
       return 0;
     }
     if (stage.resume && stage.force) {
@@ -205,7 +211,7 @@ int RunReconAuto(const std::vector<std::string>& raw_args,
       ImageMaskOptions masks;
       if (values.count("--sfm.ImageReader.mask_path")) masks.mask_path = values.at("--sfm.ImageReader.mask_path");
       if (values.count("--sfm.ImageReader.camera_mask_path")) masks.camera_mask_path = values.at("--sfm.ImageReader.camera_mask_path");
-      if (!masks.Empty()) {
+      if (!stage.dry_run && !masks.Empty()) {
         identity_arguments.push_back("@image_masks=" +
             FeatureMasks(images, ListImageFiles(images), masks).Fingerprint());
       }

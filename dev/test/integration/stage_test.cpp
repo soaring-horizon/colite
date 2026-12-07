@@ -1,3 +1,6 @@
+#include "colite/core/version.h"
+#include "colite/exe/model_tools.h"
+#include "colite/io/sfm_workspace.h"
 #include "colite/exe/stage.h"
 #include "colite/exe/mvs_stages.h"
 #include "colite/exe/recon_mvs.h"
@@ -423,6 +426,45 @@ TEST_F(StageContractTest, PipelineSurfaceOptionsUseSharedValidationAndIndependen
     args.insert(args.end(), extra.begin(), extra.end());
     EXPECT_THROW(ParseReconMvsArguments(args), std::invalid_argument) << extra.front();
   }
+}
+
+TEST_F(StageContractTest, ReconAutoPrintsVersionAndRejectsMissingPathValues) {
+  std::ostringstream out, err;
+  EXPECT_EQ(RunReconAuto({"recon_auto", "--version"}, out, err), 0);
+  EXPECT_EQ(out.str(), std::string(colite::Version()) + "\n");
+  out.str("");
+  EXPECT_NE(RunReconAuto({"recon_auto", "--image_path", "--output_path",
+                          root.u8string(), "--dry_run"}, out, err), 0);
+  EXPECT_NE(err.str().find("Missing value for --image_path"), std::string::npos);
+  EXPECT_TRUE(out.str().empty());
+}
+
+TEST_F(StageContractTest, ModelTransformerValidatesSimilarityMatrices) {
+  const auto model = root / "input";
+  const auto output = root / "transformed";
+  const auto matrix = root / "transform.txt";
+  Write(model / "cameras.txt", "1 PINHOLE 100 80 50 50 50 40\n");
+  Write(model / "images.txt",
+        "1 1 0 0 0 0 0 0 1 a.jpg\n50 40 1\n"
+        "2 1 0 0 0 -1 0 0 1 b.jpg\n25 40 1\n");
+  Write(model / "points3D.txt", "1 0 0 2 255 255 255 0 1 0 2 0\n");
+  const std::vector<std::string> args{
+      "model_transformer", "--input_path", model.u8string(),
+      "--output_path", output.u8string(), "--transform_path", matrix.u8string()};
+  std::ostringstream out, err;
+  for (const std::string invalid : {"2 0 0 10 0 3 0 20 0 0 2 30",
+                                    "2 0 0 10 0 2 0 20 0 0 2 30 1 0 0 1",
+                                    "2 0 0 10 0 2 0 20 0 0 2 30 trailing"}) {
+    Write(matrix, invalid);
+    EXPECT_NE(RunModelTransformer(args, out, err), 0);
+    EXPECT_FALSE(std::filesystem::exists(output));
+  }
+  std::ofstream(matrix, std::ios::binary)
+      << "2 0 0 10\r\n\r\n0 2 0 20\r\n0 0 2 30\r\n0 0 0 1";
+  err.str("");
+  ASSERT_EQ(RunModelTransformer(args, out, err), 0) << err.str();
+  const auto transformed = ReadColmapReconstruction(output, ColmapModelFormat::kBinary);
+  EXPECT_TRUE(transformed.GetPoint3D(1).xyz.isApprox(Eigen::Vector3d(10, 20, 34)));
 }
 
 TEST_F(StageContractTest, ReconAutoValidatesAndRoutesMvsOptionsBeforeSfm) {

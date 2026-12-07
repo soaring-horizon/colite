@@ -71,32 +71,29 @@ inline bool ApplySfmMatchingExecutionOption(const std::string& name, const std::
 inline std::vector<std::string> NormalizeSfmArguments(
     const std::vector<std::string>& input, SfmOptionScope scope) {
   if (input.empty()) return input;
-  std::vector<std::string> expanded{input.front()};
-  for (std::size_t i = 1; i < input.size(); ++i) {
-    const auto equal = input[i].find('=');
-    if (input[i].rfind("--", 0) == 0 && equal != std::string::npos) {
-      expanded.push_back(input[i].substr(0, equal));
-      expanded.push_back(input[i].substr(equal + 1));
-    } else expanded.push_back(input[i]);
-  }
   std::set<std::string> seen;
   std::vector<std::string> result{input.front()};
   std::size_t camera_modes = 0;
   std::string feature_type = "sift";
   std::string matcher_type = "SIFT_BRUTEFORCE";
-  for (std::size_t i = 1; i < expanded.size(); ++i) {
-    std::string name = expanded[i];
+  for (std::size_t i = 1; i < input.size(); ++i) {
+    const auto equal = input[i].find('=');
+    std::string name = input[i].substr(0, equal);
     if (name == "-h") name = "--help";
     if (name.rfind("--", 0) != 0) throw std::invalid_argument("Unexpected argument: " + name);
     if (!seen.insert(name).second) throw std::invalid_argument("Duplicate option: " + name);
     const bool no_value = name == "--help" || name == "--version" ||
                           name == "--resume" || name == "--force" || name == "--dry_run";
     std::string value;
-    if (!no_value) {
-      if (i + 1 == expanded.size() || expanded[i + 1].rfind("--", 0) == 0) {
+    if (equal != std::string::npos) {
+      if (no_value) throw std::invalid_argument(name + " does not take a value");
+      value = input[i].substr(equal + 1);
+    } else if (!no_value) {
+      if (i + 1 == input.size() || input[i + 1].rfind("--", 0) == 0 ||
+          input[i + 1] == "-h") {
         throw std::invalid_argument("Missing value for " + name);
       }
-      value = expanded[++i];
+      value = input[++i];
     }
     if (name == "--ImageReader.single_camera" ||
         name == "--ImageReader.single_camera_per_folder" ||

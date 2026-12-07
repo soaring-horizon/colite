@@ -94,6 +94,16 @@ TEST(ReconSfmExeTest, PrintsHelp) {
   EXPECT_TRUE(err.str().empty());
 }
 
+TEST(ReconSfmExeTest, PreservesAttachedValuesThatLookLikeOptions) {
+  EXPECT_NO_THROW(exe::ValidateReconSfmArguments(
+      {"recon_sfm", "--image_path=--images", "--output_path=workspace"}));
+  EXPECT_THROW(exe::ValidateReconSfmArguments(
+      {"recon_sfm", "--image_path", "--output_path=workspace"}),
+      std::invalid_argument);
+  EXPECT_THROW(exe::ValidateReconSfmArguments({"recon_sfm", "--help=value"}),
+               std::invalid_argument);
+}
+
 TEST(ReconSfmExeTest, MapperThreadsAreValidatedAcrossPipelineKinds) {
   for (const auto* mapper : {"incremental", "global", "hierarchical"}) {
     const std::vector<std::string> base{"recon_sfm", "--image_path", "images",

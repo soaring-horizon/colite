@@ -6,6 +6,7 @@
 #include <fstream>
 #include <iomanip>
 #include <limits>
+#include <locale>
 #include <map>
 #include <sstream>
 #include <set>
@@ -119,8 +120,10 @@ std::map<std::string, Eigen::Vector3d> References(
   std::map<std::string, Eigen::Vector3d> result;
   std::string line;
   while (std::getline(file, line)) {
-    if (line.empty() || line.front() == '#') continue;
+    const auto first = line.find_first_not_of(" \t\r");
+    if (first == std::string::npos || line[first] == '#') continue;
     std::istringstream stream(line);
+    stream.imbue(std::locale::classic());
     std::string name;
     Eigen::Vector3d xyz;
     if (!(stream >> name >> xyz.x() >> xyz.y() >> xyz.z()) || !xyz.allFinite()) {
@@ -146,10 +149,18 @@ std::size_t SetPriors(const std::map<std::string, Eigen::Vector3d>& priors,
 
 SimilarityTransform3 Transform(const std::filesystem::path& path) {
   std::ifstream file(path);
+  file.imbue(std::locale::classic());
+  if (!file) throw std::runtime_error("Failed to read transform matrix: " + path.u8string());
   std::vector<double> values;
-  double value;
-  while (file >> value) values.push_back(value);
-  if (values.size() != 12 && values.size() != 16) {
+  values.reserve(16);
+  while (file >> std::ws && !file.eof()) {
+    double value;
+    if (values.size() == 16 || !(file >> value) || !std::isfinite(value)) {
+      throw std::runtime_error("Invalid transform matrix entry");
+    }
+    values.push_back(value);
+  }
+  if (file.bad() || (values.size() != 12 && values.size() != 16)) {
     throw std::runtime_error("Transform must be a 3x4 or 4x4 matrix");
   }
   Eigen::Matrix3d scaled_rotation;
@@ -158,12 +169,23 @@ SimilarityTransform3 Transform(const std::filesystem::path& path) {
     for (int col = 0; col < 3; ++col) scaled_rotation(row, col) = values[row * 4 + col];
     translation[row] = values[row * 4 + 3];
   }
-  const double scale = (scaled_rotation.col(0).norm() +
-                        scaled_rotation.col(1).norm() +
-                        scaled_rotation.col(2).norm()) / 3.0;
-  if (!(scale > 1e-12)) throw std::runtime_error("Invalid transform scale");
+  constexpr double kTolerance = 1e-5;
+  if (values.size() == 16 &&
+      (std::abs(values[12]) > kTolerance || std::abs(values[13]) > kTolerance ||
+       std::abs(values[14]) > kTolerance || std::abs(values[15] - 1.0) > kTolerance)) {
+    throw std::runtime_error("Invalid homogeneous row in transform matrix");
+  }
+  const double scale = scaled_rotation.col(0).stableNorm() / 3.0 +
+                       scaled_rotation.col(1).stableNorm() / 3.0 +
+                       scaled_rotation.col(2).stableNorm() / 3.0;
+  if (!std::isfinite(scale) || scale <= 1e-12) {
+    throw std::runtime_error("Invalid transform scale");
+  }
   const Eigen::JacobiSVD<Eigen::Matrix3d> svd(
       scaled_rotation / scale, Eigen::ComputeFullU | Eigen::ComputeFullV);
+  if ((svd.singularValues().array() - 1.0).abs().maxCoeff() > kTolerance) {
+    throw std::runtime_error("Transform must have uniform scale and orthogonal axes");
+  }
   SimilarityTransform3 transform;
   transform.scale = scale;
   transform.rotation = svd.matrixU() * svd.matrixV().transpose();
@@ -250,7 +272,8 @@ int RunModelTransformer(const std::vector<std::string>& args,
     LOG(INFO) << "Model transformer: input=" << options.input.string()
               << " output=" << options.output.string();
     Reconstruction model = ReadColmapReconstruction(options.input, options.input_format);
-    const SimilarityTransform3 transform = Transform(options.values.at("--transform_path"));
+    const SimilarityTransform3 transform =
+        Transform(std::filesystem::u8path(options.values.at("--transform_path")));
     TransformReconstruction(transform, &model);
     UpdatePoint3DReprojectionErrors(&model);
     WriteColmapReconstruction(options.output, model, options.output_format);

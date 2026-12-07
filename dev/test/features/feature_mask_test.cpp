@@ -172,10 +172,10 @@ TEST_F(FeatureMaskTest, StandaloneExtractorInvalidatesChangedMaskBeforeCacheHit)
   EXPECT_NE(err.str().find("Cannot decode image mask"), std::string::npos);
 }
 
-TEST_F(FeatureMaskTest, AutoValidatesMasksBeforeDryRunWithoutWritingOutputs) {
+TEST_F(FeatureMaskTest, AutoDryRunChecksMaskPathWithoutDecodingOrWriting) {
   ASSERT_TRUE(cv::imwrite((root / "images/view.png").string(), cv::Mat(16, 16, CV_8UC1, cv::Scalar(128))));
   const auto mask = root / "global.png", output = root / "pipeline";
-  ASSERT_TRUE(cv::imwrite(mask.string(), cv::Mat(16, 16, CV_8UC1, cv::Scalar(255))));
+  { std::ofstream file(mask); file << "placeholder for an image to be supplied before execution"; }
   const std::vector<std::string> args{"colite", "recon_auto", "--image_path", (root / "images").string(),
       "--output_path", output.string(), "--stop_after", "sfm", "--dry_run", "--sfm.ImageReader.camera_mask_path", mask.string(),
       "--sfm.FeatureExtraction.use_gpu", "0", "--sfm.FeatureMatching.use_gpu", "0"};
