@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <limits>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -9,6 +10,7 @@
 
 #include "colite/core/geometry.h"
 #include "colite/sfm/ceres_manifold_compat.h"
+#include "colite/sfm/reprojection_cost.h"
 
 namespace colite {
 namespace {
@@ -435,6 +437,58 @@ TEST(GlobalBundleAdjusterTest, TrackLengthFiltersObjectiveWithoutDeletingStructu
   const auto invalid = AdjustGlobalBundle(options, &reconstruction);
   EXPECT_FALSE(invalid.success);
   for (const auto& [id, xyz] : before) EXPECT_EQ(reconstruction.GetPoint3D(id).xyz, xyz);
+}
+
+TEST(GlobalBundleAdjusterTest, ProjectionDerivativeRespectsSceneScale) {
+  for (const auto model : {CameraModelId::kRadial, CameraModelId::kOpenCV,
+                           CameraModelId::kFullOpenCV}) {
+    SCOPED_TRACE(CameraModelIdToName(model));
+    const auto camera_params = InitializeCameraParams(model, 700.0, 1000, 800);
+    const auto cost = std::unique_ptr<ceres::CostFunction>(
+        bundle_internal::CreateReprojectionCost(model, camera_params.size(), {0.0, 0.0}));
+    const double rotation[4]{0.0, 0.0, 0.0, 1.0};
+    const double translation[3]{0.0, 0.0, 0.0};
+    for (const double depth : {1e-10, 4.0, 1e10}) {
+      const double point[3]{0.2 * depth, -0.1 * depth, depth};
+      const double* params[4]{rotation, translation, point, camera_params.data()};
+      double residual[2]{};
+      double point_jacobian[6]{};
+      std::vector<double> camera_jacobian(2 * camera_params.size());
+      double* jacobians[4]{nullptr, nullptr, point_jacobian, camera_jacobian.data()};
+      ASSERT_TRUE(cost->Evaluate(params, residual, jacobians));
+      EXPECT_NEAR(point_jacobian[0] * depth, 700.0, 1e-5);
+      EXPECT_NEAR(point_jacobian[2] * depth, -140.0, 1e-5);
+      EXPECT_NEAR(point_jacobian[4] * depth, 700.0, 1e-5);
+      EXPECT_NEAR(point_jacobian[5] * depth, 70.0, 1e-5);
+      EXPECT_NEAR(camera_jacobian[0], 0.2, 1e-8);
+    }
+  }
+}
+
+TEST(GlobalBundleAdjusterTest, OpenCVDerivativeIncludesTangentialDistortion) {
+  constexpr auto model = CameraModelId::kOpenCV;
+  const std::vector<double> camera_params{900, 600, 500, 400, 0.12, -0.02, 0.015, -0.01};
+  const auto cost = std::unique_ptr<ceres::CostFunction>(
+      bundle_internal::CreateReprojectionCost(model, camera_params.size(), {0.0, 0.0}));
+  const double rotation[4]{0.0, 0.0, 0.0, 1.0};
+  const double translation[3]{0.0, 0.0, 0.0};
+  const Eigen::Vector3d point(0.7, -0.4, 1.4);
+  const double* params[4]{rotation, translation, point.data(), camera_params.data()};
+  double residual[2]{}, point_jacobian[6]{};
+  double* jacobians[4]{nullptr, nullptr, point_jacobian, nullptr};
+  ASSERT_TRUE(cost->Evaluate(params, residual, jacobians));
+  constexpr double step = 1e-5;
+  for (int axis = 0; axis < 3; ++axis) {
+    auto before = point, after = point;
+    before[axis] -= step;
+    after[axis] += step;
+    Eigen::Vector2d projected_before, projected_after;
+    ASSERT_TRUE(ProjectPointWithCameraParams(model, camera_params.data(), before, &projected_before));
+    ASSERT_TRUE(ProjectPointWithCameraParams(model, camera_params.data(), after, &projected_after));
+    const Eigen::Vector2d numerical = (projected_after - projected_before) / (2 * step);
+    EXPECT_NEAR(point_jacobian[axis], numerical.x(), 2e-6);
+    EXPECT_NEAR(point_jacobian[3 + axis], numerical.y(), 2e-6);
+  }
 }
 
 TEST(GlobalBundleAdjusterTest, SupportsEveryRegisteredCameraModel) {

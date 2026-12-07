@@ -20,7 +20,7 @@
 namespace colite::controllers {
 
 inline constexpr const char* kSfmMappingImplementationVersion =
-    "sfm_mapper_v76_global_rotations";
+    "sfm_mapper_v77_projection_derivatives";
 
 inline std::string SfmMappingImplementationKey() {
   return std::string(kSfmMappingImplementationVersion) + ":pose_solver=" +

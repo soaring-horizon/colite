@@ -65,9 +65,13 @@ bool ProjectCommonCamera(const double* params, const Eigen::Vector3d& xyz,
                          Eigen::Vector2d* projected,
                          Eigen::Matrix<double, 2, 3>* point_jacobian,
                          double* camera_jacobian) {
-  constexpr bool kSeparateFocals = model == CameraModelId::kPinhole;
-  constexpr bool kRadial = model == CameraModelId::kSimpleRadial;
-  constexpr int kNumParams = kSeparateFocals || kRadial ? 4 : 3;
+  constexpr bool kOpenCV = model == CameraModelId::kOpenCV;
+  constexpr bool kSeparateFocals = model == CameraModelId::kPinhole || kOpenCV;
+  constexpr bool kSecondRadial = model == CameraModelId::kRadial || kOpenCV;
+  constexpr bool kRadial = model == CameraModelId::kSimpleRadial || kSecondRadial;
+  constexpr int kCenter = kSeparateFocals ? 2 : 1;
+  constexpr int kFirstRadial = kCenter + 2;
+  constexpr int kNumParams = kFirstRadial + (kOpenCV ? 4 : kSecondRadial ? 2 : kRadial ? 1 : 0);
   constexpr double kEpsilon = std::numeric_limits<double>::epsilon();
   const double fx = params[0];
   const double fy = kSeparateFocals ? params[1] : fx;
@@ -82,37 +86,86 @@ bool ProjectCommonCamera(const double* params, const Eigen::Vector3d& xyz,
   const double x = xyz.x() * inverse_z;
   const double y = xyz.y() * inverse_z;
   const double radius2 = kRadial ? x * x + y * y : 0.0;
-  const double radial = kRadial ? params[3] : 0.0;
-  const double scale = kRadial ? 1.0 + radial * radius2 : 1.0;
-  const double dx = x * scale;
-  const double dy = y * scale;
-  const int center = kSeparateFocals ? 2 : 1;
-  *projected = {fx * dx + params[center], fy * dy + params[center + 1]};
+  const double k1 = kRadial ? params[kFirstRadial] : 0.0;
+  const double k2 = kSecondRadial ? params[kFirstRadial + 1] : 0.0;
+  double scale = 1.0;
+  if constexpr (kRadial) scale += k1 * radius2;
+  if constexpr (kSecondRadial) scale += k2 * radius2 * radius2;
+  double dx = x * scale;
+  double dy = y * scale;
+  if constexpr (kOpenCV) {
+    const double p1 = params[6], p2 = params[7];
+    dx += 2.0 * p1 * x * y + p2 * (radius2 + 2.0 * x * x);
+    dy += p1 * (radius2 + 2.0 * y * y) + 2.0 * p2 * x * y;
+  }
+  *projected = {fx * dx + params[kCenter], fy * dy + params[kCenter + 1]};
   if (!projected->allFinite()) return false;
 
   if (point_jacobian) {
-    const double xx = (scale + 2.0 * radial * x * x) * fx * inverse_z;
-    const double yy = (scale + 2.0 * radial * y * y) * fy * inverse_z;
-    const double xy = kRadial ? 2.0 * radial * x * y * fx * inverse_z : 0.0;
-    *point_jacobian << xx, xy, -(xx * x + xy * y),
-                       xy, yy, -(xy * x + yy * y);
+    double radial_gradient = 2.0 * k1;
+    if constexpr (kSecondRadial) radial_gradient += 4.0 * k2 * radius2;
+    double xx = kRadial ? scale + radial_gradient * x * x : 1.0;
+    double yy = kRadial ? scale + radial_gradient * y * y : 1.0;
+    double xy = kRadial ? radial_gradient * x * y : 0.0;
+    if constexpr (kOpenCV) {
+      const double p1 = params[6], p2 = params[7];
+      xx += 2.0 * p1 * y + 6.0 * p2 * x;
+      yy += 6.0 * p1 * y + 2.0 * p2 * x;
+      xy += 2.0 * p1 * x + 2.0 * p2 * y;
+    }
+    const double xx_pixel = fx * inverse_z * xx;
+    const double xy_pixel = kRadial ? fx * inverse_z * xy : 0.0;
+    const double yx_pixel = kOpenCV ? fy * inverse_z * xy : xy_pixel;
+    const double yy_pixel = fy * inverse_z * yy;
+    *point_jacobian << xx_pixel, xy_pixel, -(xx_pixel * x + xy_pixel * y),
+                       yx_pixel, yy_pixel, -(yx_pixel * x + yy_pixel * y);
     if (!point_jacobian->allFinite()) return false;
   }
   if (camera_jacobian) {
     Eigen::Map<Eigen::Matrix<double, 2, kNumParams, Eigen::RowMajor>> out(
         camera_jacobian);
-    if constexpr (kSeparateFocals) {
-      out << x, 0.0, 1.0, 0.0,
-             0.0, y, 0.0, 1.0;
-    } else if constexpr (kRadial) {
-      out << dx, 1.0, 0.0, fx * x * radius2,
-             dy, 0.0, 1.0, fy * y * radius2;
-    } else {
-      out << x, 1.0, 0.0,
-             y, 0.0, 1.0;
+    out.setZero();
+    out(0, 0) = dx;
+    out(1, kSeparateFocals ? 1 : 0) = dy;
+    out(0, kCenter) = 1.0;
+    out(1, kCenter + 1) = 1.0;
+    if constexpr (kRadial) {
+      out.col(kFirstRadial) << fx * x * radius2, fy * y * radius2;
     }
+    if constexpr (kSecondRadial) {
+      out.col(kFirstRadial + 1) = out.col(kFirstRadial) * radius2;
+    }
+    if constexpr (kOpenCV) {
+      out.col(6) << fx * 2.0 * x * y, fy * (radius2 + 2.0 * y * y);
+      out.col(7) << fx * (radius2 + 2.0 * x * x), fy * 2.0 * x * y;
+    }
+    if (!out.allFinite()) return false;
   }
   return true;
+}
+
+template <typename Project>
+bool DifferentiateProjection(double value, double scale,
+                             const Eigen::Vector2d& projected,
+                             const Project& project, Eigen::Vector2d* derivative) {
+  // Central-difference step, scaled in the units of the parameter.
+  constexpr double kRelativeStep = 6.055454452393343e-6;  // cbrt(double epsilon)
+  const double step = kRelativeStep * scale;
+  const double upper_value = value + step;
+  const double lower_value = value - step;
+  Eigen::Vector2d upper, lower;
+  const bool upper_available = upper_value > value && project(upper_value, &upper);
+  const bool lower_available = lower_value < value && project(lower_value, &lower);
+  if (upper_available && lower_available) {
+    *derivative = (upper - lower) / (upper_value - lower_value);
+  } else if (upper_available) {
+    *derivative = (upper - projected) / (upper_value - value);
+  } else if (lower_available) {
+    *derivative = (projected - lower) / (value - lower_value);
+  } else {
+    return false;
+  }
+  return derivative->allFinite();
 }
 
 bool ProjectBundlePoint(CameraModelId model, const double* params,
@@ -130,33 +183,45 @@ bool ProjectBundlePoint(CameraModelId model, const double* params,
     case CameraModelId::kSimpleRadial:
       return ProjectCommonCamera<CameraModelId::kSimpleRadial>(
           params, xyz, pixel, point_jacobian, camera_jacobian);
+    case CameraModelId::kRadial:
+      return ProjectCommonCamera<CameraModelId::kRadial>(
+          params, xyz, pixel, point_jacobian, camera_jacobian);
+    case CameraModelId::kOpenCV:
+      return ProjectCommonCamera<CameraModelId::kOpenCV>(
+          params, xyz, pixel, point_jacobian, camera_jacobian);
     default:
       break;
   }
   if (!ProjectPointWithCameraParams(model, params, xyz, pixel)) return false;
-  constexpr double kStep = 1e-6;
   if (point_jacobian) {
     for (int axis = 0; axis < 3; ++axis) {
       Eigen::Vector3d shifted = xyz;
-      shifted[axis] += kStep;
-      Eigen::Vector2d shifted_pixel;
-      if (!ProjectPointWithCameraParams(model, params, shifted, &shifted_pixel)) {
+      Eigen::Vector2d derivative;
+      const double scale = std::max(std::abs(xyz[axis]), xyz.z());
+      if (!DifferentiateProjection(xyz[axis], scale, *pixel,
+          [&](double value, Eigen::Vector2d* moved) {
+            shifted[axis] = value;
+            return ProjectPointWithCameraParams(model, params, shifted, moved);
+          }, &derivative)) {
         return false;
       }
-      point_jacobian->col(axis) = (shifted_pixel - *pixel) / kStep;
+      point_jacobian->col(axis) = derivative;
     }
   }
   if (camera_jacobian) {
     std::vector<double> shifted(params, params + num_params);
     for (std::size_t i = 0; i < num_params; ++i) {
-      shifted[i] += kStep;
-      Eigen::Vector2d shifted_pixel;
-      if (!ProjectPointWithCameraParams(model, shifted.data(), xyz, &shifted_pixel)) {
+      Eigen::Vector2d derivative;
+      if (!DifferentiateProjection(params[i], std::max(1.0, std::abs(params[i])), *pixel,
+          [&](double value, Eigen::Vector2d* moved) {
+            shifted[i] = value;
+            return ProjectPointWithCameraParams(model, shifted.data(), xyz, moved);
+          }, &derivative)) {
         return false;
       }
       shifted[i] = params[i];
-      camera_jacobian[i] = (shifted_pixel.x() - pixel->x()) / kStep;
-      camera_jacobian[num_params + i] = (shifted_pixel.y() - pixel->y()) / kStep;
+      camera_jacobian[i] = derivative.x();
+      camera_jacobian[num_params + i] = derivative.y();
     }
   }
   return true;
