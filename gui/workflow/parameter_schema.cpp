@@ -3,13 +3,16 @@
 #include <QCoreApplication>
 #include <QDir>
 #include <QProcess>
+#include <QPointer>
 #include <QJsonDocument>
 #include <QDateTime>
+#include <QTimer>
+#include <utility>
 #include <cmath>
 #include <stdexcept>
 
 namespace colite::gui {
-QJsonObject engineCapabilities() {
+void queryEngineCapabilities(QObject* owner, std::function<void(const QJsonObject&)> callback) {
   const auto path = QDir(QCoreApplication::applicationDirPath()).filePath(
 #ifdef Q_OS_WIN
       "colite.exe"
@@ -20,14 +23,35 @@ QJsonObject engineCapabilities() {
   static QString identity;
   static QJsonObject cached;
   const QFileInfo info(path);
-  const auto stamp = path + QString::number(info.size()) + QString::number(info.lastModified().toMSecsSinceEpoch());
-  if (identity == stamp) return cached;
-  identity = stamp; cached = {};
-  QProcess probe; probe.start(path, {"--capabilities"});
-  if (probe.waitForFinished(3000) && probe.exitCode() == 0)
-    cached = QJsonDocument::fromJson(probe.readAllStandardOutput()).object();
-  else { probe.kill(); probe.waitForFinished(1000); }
-  return cached;
+  const auto stamp = path + '\n' + QString::number(info.size()) +
+      '\n' + QString::number(info.lastModified().toMSecsSinceEpoch());
+  if (identity == stamp) {
+    callback(cached);
+    return;
+  }
+  auto* probe = new QProcess(QCoreApplication::instance());
+  const QPointer<QObject> target(owner);
+  const auto complete = [probe, stamp, target, callback = std::move(callback)](bool success) {
+    QObject::disconnect(probe, nullptr, probe, nullptr);
+    const auto json = success
+        ? QJsonDocument::fromJson(probe->readAllStandardOutput()) : QJsonDocument{};
+    probe->deleteLater();
+    const auto capabilities = json.object();
+    if (!capabilities.isEmpty()) {
+      identity = stamp;
+      cached = capabilities;
+    }
+    if (target) callback(capabilities);
+  };
+  QObject::connect(probe, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
+      probe, [complete](int exitCode, QProcess::ExitStatus status) {
+        complete(status == QProcess::NormalExit && exitCode == 0);
+      });
+  QObject::connect(probe, &QProcess::errorOccurred, probe, [complete](QProcess::ProcessError error) {
+    if (error == QProcess::FailedToStart) complete(false);
+  });
+  QTimer::singleShot(3000, probe, [probe] { probe->kill(); });
+  probe->start(path, {"--capabilities"});
 }
 QStringList workflowNames() {
   return {QString::fromUtf8("图像导入"), QString::fromUtf8("特征提取"), QString::fromUtf8("特征匹配"),

@@ -1,5 +1,7 @@
 #pragma once
+#include <functional>
 #include <QJsonObject>
+#include <QObject>
 #include <QStringList>
 #include <QVector>
 
@@ -21,5 +23,5 @@ bool parameterActive(const ParameterSpec& spec, const QJsonObject& parameters);
 QJsonObject effectiveParameters(const QJsonObject& parameters);
 void validateParameterValues(const QJsonObject& parameters);
 QStringList workflowNames();
-QJsonObject engineCapabilities();
+void queryEngineCapabilities(QObject* owner, std::function<void(const QJsonObject&)> callback);
 }

@@ -5,6 +5,17 @@
 #include <stdexcept>
 
 namespace colite::gui {
+namespace {
+QString requiredCapability(const ParameterSpec& spec, int index) {
+  if ((spec.key == "FeatureExtraction.type" || spec.key == "matching_method") && index > 0)
+    return "learned_features";
+  if (spec.key.startsWith("learned_") && spec.values[index] == "cuda") return "learned_cuda";
+  if (spec.key == "surface_method" && index > 0) return "delaunay";
+  if (spec.key == "mapper_method" && index > 0) return "global_mapping";
+  return {};
+}
+}  // namespace
+
 ParameterDialog::ParameterDialog(const Project& project, int stage, bool singleStage,
                                  bool canRun, QWidget* parent)
     : QDialog(parent), original_(project), acceptedProject_(project), acceptedParameters_(project.parameters) {
@@ -12,8 +23,10 @@ ParameterDialog::ParameterDialog(const Project& project, int stage, bool singleS
   const auto names = workflowNames();
   stage = qBound(0, stage, 6);
   setWindowTitle(singleStage ? tr("%1 · 参数").arg(names[stage]) : tr("流程参数"));
-  resize(QSize(singleStage ? 700 : 880, 680).boundedTo(
-      QGuiApplication::primaryScreen()->availableGeometry().size() - QSize(40, 60)));
+  const QSize preferred(singleStage ? 700 : 880, 680);
+  const auto* screen = QGuiApplication::primaryScreen();
+  resize(screen ? preferred.boundedTo(screen->availableGeometry().size() - QSize(40, 60))
+                : preferred);
   auto* layout = new QVBoxLayout(this);
   layout->setContentsMargins(20, 18, 20, 18);
   layout->setSpacing(14);
@@ -70,6 +83,7 @@ ParameterDialog::ParameterDialog(const Project& project, int stage, bool singleS
   source->setTextInteractionFlags(Qt::TextSelectableByMouse);
   forms[0]->addWidget(new QLabel(tr("照片来源")));
   forms[0]->addWidget(source);
+  QVector<QPair<QStandardItem*, QString>> capabilityItems;
   for (const auto& spec : parameterSpecs()) {
     const auto initial = parameterText(project.parameters.value(spec.key), parameterDefault(spec, project.parameters));
     QWidget* editor = nullptr;
@@ -78,16 +92,12 @@ ParameterDialog::ParameterDialog(const Project& project, int stage, bool singleS
       auto* combo = new QComboBox;
       for (int i = 0; i < spec.values.size(); ++i) {
         combo->addItem(spec.labels.value(i, spec.values[i]), spec.values[i]);
-        const auto capabilities = engineCapabilities();
-        const bool unavailable = (spec.key == "FeatureExtraction.type" && i > 0 && !capabilities["learned_features"].toBool()) ||
-            (spec.key.startsWith("learned_") && spec.values[i] == "cuda" && !capabilities["learned_cuda"].toBool()) ||
-            (spec.key == "matching_method" && i > 0 && !capabilities["learned_features"].toBool()) ||
-            (spec.key == "surface_method" && i > 0 && !capabilities["delaunay"].toBool()) ||
-            (spec.key == "mapper_method" && i > 0 && !capabilities["global_mapping"].toBool());
-        if (unavailable) {
+        const auto capability = requiredCapability(spec, i);
+        if (!capability.isEmpty()) {
           auto* item = static_cast<QStandardItemModel*>(combo->model())->item(i);
-          item->setEnabled(false); item->setToolTip(tr("当前引擎未包含此功能"));
-          item->setText(combo->itemText(i) + tr("（不可用）"));
+          item->setEnabled(false);
+          item->setToolTip(tr("正在检测引擎能力"));
+          capabilityItems.append({item, capability});
         }
       }
       int index = combo->findData(initial);
@@ -131,6 +141,16 @@ ParameterDialog::ParameterDialog(const Project& project, int stage, bool singleS
     form->addWidget(container);
     fields_.append({spec.key, initial, editor, spec.page, container, label});
   }
+  queryEngineCapabilities(this, [this, capabilityItems](const QJsonObject& capabilities) {
+    for (const auto& [item, key] : capabilityItems) {
+      const bool available = capabilities[key].toBool();
+      item->setEnabled(available);
+      item->setToolTip(available ? QString{} : capabilities.isEmpty()
+          ? tr("无法确认引擎能力，请重新打开参数窗口")
+          : tr("当前引擎未包含此功能"));
+      if (!available) item->setText(item->text() + tr("（不可用）"));
+    }
+  });
   updateFields();
 
   follow_ = new QCheckBox(tr("从当前节点继续运行到纹理映射"));
