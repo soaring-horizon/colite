@@ -173,7 +173,7 @@ if(COLITE_ENABLE_DELAUNAY_MESHING AND CGAL_FOUND)
   target_compile_definitions(colite_core PUBLIC COLITE_ENABLE_DELAUNAY_MESHING)
 endif()
 
-if(COLITE_ENABLE_CUDA_SIFT OR COLITE_ENABLE_CUDA_MATCHER)
+if(COLITE_ENABLE_CUDA_SIFT OR COLITE_ENABLE_CUDA_MATCHER OR COLITE_ENABLE_CUDA_MVS)
   target_link_libraries(colite_core PUBLIC CUDA::cudart)
 endif()
 
@@ -192,8 +192,10 @@ if(COLITE_ENABLE_CUDA_MVS)
   target_compile_definitions(colite_core PUBLIC COLITE_ENABLE_CUDA_MVS)
   target_compile_options(colite_core
     PRIVATE
-      $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math;--expt-relaxed-constexpr;-Xcudafe=--diag_suppress=20012>
+      $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr;-Xcudafe=--diag_suppress=20012>
   )
+  set_property(SOURCE mvs/patch_match_cuda.cu APPEND PROPERTY COMPILE_OPTIONS
+    --use_fast_math)
 endif()
 
 if(MSVC)
