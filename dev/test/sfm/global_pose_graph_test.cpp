@@ -155,6 +155,35 @@ TEST(GlobalPoseGraphTest, RefitsRotationsWithoutRejectedEdges) {
   }
 }
 
+TEST(GlobalPoseGraphTest, RejectsOutlierBatchesSupportedByReliablePaths) {
+  std::vector<RelativePoseConstraint> constraints;
+  const auto identity = Eigen::Quaterniond::Identity();
+  for (ImageId id = 2; id <= 12; ++id) {
+    constraints.push_back(MakeConstraint(1, id, identity, {-1, 0, 0}));
+    if (id > 2) {
+      constraints.push_back(MakeConstraint(id - 1, id, identity, {-1, 0, 0}));
+    }
+  }
+  const auto good = constraints.size();
+  for (ImageId id = 2; id <= 6; ++id) {
+    const auto outlier = Eigen::Quaterniond(
+        Eigen::AngleAxisd(0.7, Eigen::Vector3d::UnitZ()));
+    constraints.push_back(MakeConstraint(id, id + 6, outlier, {-1, 0, 0}));
+  }
+  RotationAveragingOptions options;
+  options.max_num_iterations = 2;
+  std::map<ImageId, Eigen::Quaterniond> rotations;
+  const auto summary = EstimateGlobalRotations(constraints, 1, options, &rotations);
+  ASSERT_TRUE(summary.success);
+  EXPECT_EQ(rotations.size(), 12U);
+  EXPECT_EQ(summary.num_used_constraints, good);
+  EXPECT_EQ(summary.num_rejected_constraints, 5U);
+  EXPECT_EQ(summary.used_constraint_indices.back(), good - 1);
+  for (const auto& [id, rotation] : rotations) {
+    EXPECT_NEAR(std::abs(rotation.w()), 1.0, 1e-12) << id;
+  }
+}
+
 TEST(GlobalPoseGraphTest, PositionsOnlyTheAnchorConnectedComponent) {
   const std::vector<RelativePoseConstraint> constraints{
       MakeConstraint(1, 2, Eigen::Quaterniond::Identity(), {-1, 0, 0}),
