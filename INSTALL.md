@@ -37,7 +37,7 @@ cmake --install dev/output/build-wsl-release --prefix "$PWD/output/cli-install"
 ./output/cli-install/bin/colite --version
 ```
 
-这些 preset 也可在原生 Linux 使用。CUDA CLI 用 `wsl-colite-cuda` preset，可通过 `-DCMAKE_CUDA_COMPILER=...` 和 `-DCMAKE_CUDA_ARCHITECTURES=...` 选择工具链和架构。未指定架构时使用 75（Turing，含 PTX），也可通过 `CUDAARCHS` 覆盖。无 AVX2 的 CPU 构建时请加 `-DCOLITE_ENABLE_AVX2=OFF`。
+这些 preset 也可在原生 Linux 使用。CUDA CLI 用 `wsl-colite-cuda` preset，可通过 `-DCMAKE_CUDA_COMPILER=...` 和 `-DCMAKE_CUDA_ARCHITECTURES=...` 选择工具链和架构。未指定架构时使用 75（Turing，含 PTX），也可通过 `CUDAARCHS` 覆盖。x86 构建默认包含运行时选择的 AVX2/FMA 内核，其他架构使用标量内核。需要纯标量的 x86 构建时可加 `-DCOLITE_ENABLE_AVX2=OFF`。
 
 构建原生 Linux 桌面端：
 

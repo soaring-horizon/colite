@@ -42,6 +42,7 @@ add_library(colite_core
   ${PROJECT_SOURCE_DIR}/thirdparty/colmap/epnp.cpp
   ${PROJECT_SOURCE_DIR}/thirdparty/poselib/p3p.cpp
   core/camera.cpp
+  core/cpu_features.cpp
   core/geometry.cpp
   core/match_graph.cpp
   core/reconstruction.cpp
@@ -221,22 +222,14 @@ endif()
 if(MSVC)
   set(COLITE_OPENCV_SIFT_OPTIONS /utf-8)
   set(COLITE_VLFEAT_SIFT_OPTIONS /utf-8)
-  if(COLITE_ENABLE_AVX2)
-    list(APPEND COLITE_OPENCV_SIFT_OPTIONS /arch:AVX2)
-    list(APPEND COLITE_VLFEAT_SIFT_OPTIONS /arch:AVX2)
-  endif()
 else()
   set(COLITE_OPENCV_SIFT_OPTIONS
     -Wno-pedantic -Wno-unused-function -fno-tree-vectorize)
   set(COLITE_VLFEAT_SIFT_OPTIONS -Wno-pedantic -Wno-unused-function)
-  if(COLITE_ENABLE_AVX2)
-    list(APPEND COLITE_OPENCV_SIFT_OPTIONS -mavx2 -mfma)
-    list(APPEND COLITE_VLFEAT_SIFT_OPTIONS -mavx2 -mfma)
-  endif()
 endif()
 
-# AVX2 只作用于不跨库边界传递 Eigen 类型的 SIFT 内核，避免调用方和
-# colite_core 采用不同 Eigen 对齐 ABI（会导致 aligned pointer 被错误 free）。
+# SIMD routines carry function-level targets so common C++ code remains
+# portable and template instantiations share the same compiler ISA flags.
 set_source_files_properties(features/backends/sift_opencv.cpp PROPERTIES
   COMPILE_OPTIONS "${COLITE_OPENCV_SIFT_OPTIONS}")
 set_source_files_properties(features/backends/sift_vlfeat.c PROPERTIES

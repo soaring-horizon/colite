@@ -68,7 +68,7 @@ public:
     double getSigma() const         { return sigma; }
     void setEnablePreciseUpscale(bool enabled) { enablePreciseUpscale = enabled; }
     bool getEnablePreciseUpscale() const { return enablePreciseUpscale; }
-    void setUseAvx2(bool enabled) { useAvx2 = enabled; }
+    void setUseAvx2(bool enabled);
     bool getUseAvx2() const { return useAvx2; }
     SiftProfile getLastProfile() const { return lastProfile; }
     void setGeometryLimits(int first, int maximumOctaves, int maximumOrientations) {

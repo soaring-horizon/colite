@@ -23,6 +23,7 @@
 
 #if defined(COLITE_VLFEAT_ENABLE_AVX2)
 #include <immintrin.h>
+#include "../../core/cpu_features.h"
 #endif
 
 /* ===== Minimal macros replacing VLFeat ===== */
@@ -164,6 +165,7 @@ static inline int clamp_int(int v, int lo, int hi)
     return v < lo ? lo : (v > hi ? hi : v);
 }
 
+COLITE_AVX2_FUNCTION
 static void smooth_vertical_rowmajor_avx2(float *COLITE_RESTRICT tmp,
                                           const float *COLITE_RESTRICT src,
                                           int width, int height,
@@ -223,6 +225,7 @@ static void smooth_vertical_rowmajor_avx2(float *COLITE_RESTRICT tmp,
     }
 }
 
+COLITE_AVX2_FUNCTION
 static void smooth_horizontal_rowmajor_avx2(float *COLITE_RESTRICT dst,
                                             const float *COLITE_RESTRICT tmp,
                                             float *COLITE_RESTRICT dog_output,
@@ -301,6 +304,7 @@ static int ensure_band_temp_capacity(VlSiftFilt *f, size_t required)
     return 1;
 }
 
+COLITE_AVX2_FUNCTION
 static int vl_sift_smooth_rowmajor_avx2(VlSiftFilt *f,
                                         float *COLITE_RESTRICT output,
                                         float *COLITE_RESTRICT temp,
@@ -493,7 +497,8 @@ static void vl_sift_smooth(VlSiftFilt *f,
                            const float *kernel, int half_width)
 {
 #if defined(COLITE_VLFEAT_ENABLE_AVX2)
-    if (vl_sift_smooth_rowmajor_avx2(f, output, temp, input, dog_output,
+    if (colite::cpu_internal::Avx2FmaAvailable() &&
+        vl_sift_smooth_rowmajor_avx2(f, output, temp, input, dog_output,
                                      width, height, kernel, half_width)) {
         return;
     }
@@ -520,6 +525,24 @@ static void vl_sift_smooth(VlSiftFilt *f,
             dog_output[i] = output[i] - input[i];
     }
 }
+
+#if defined(COLITE_VLFEAT_ENABLE_AVX2) && defined(COLITE_VLFEAT_ENABLE_PARALLEL)
+COLITE_AVX2_FUNCTION
+static int upsample_vertical_avx2(const float* row0, const float* row1,
+                                  float* dst0, float* dst1, int width)
+{
+    int x = 0;
+    for (; x + 8 <= width; x += 8) {
+        const __m256 a = _mm256_loadu_ps(row0 + x);
+        const __m256 b = _mm256_loadu_ps(row1 + x);
+        _mm256_storeu_ps(dst0 + x, a);
+        _mm256_storeu_ps(dst1 + x,
+            _mm256_mul_ps(_mm256_add_ps(a, b), _mm256_set1_ps(0.5f)));
+    }
+    _mm256_zeroupper();
+    return x;
+}
+#endif
 
 // dst and src intentionally alias after the first upsampled octave.  Marking
 // either one restrict makes that in-place path undefined under GCC/Clang.
@@ -563,13 +586,8 @@ static void copy_and_upsample_2x(float *dst,
                 float *dst1 = dst0 + doubled_width;
                 int x = 0;
 #if defined(COLITE_VLFEAT_ENABLE_AVX2)
-                for (; x + 8 <= doubled_width; x += 8) {
-                    const __m256 a = _mm256_loadu_ps(row0 + x);
-                    const __m256 b = _mm256_loadu_ps(row1 + x);
-                    _mm256_storeu_ps(dst0 + x, a);
-                    _mm256_storeu_ps(dst1 + x,
-                        _mm256_mul_ps(_mm256_add_ps(a, b), _mm256_set1_ps(0.5f)));
-                }
+                if (colite::cpu_internal::Avx2FmaAvailable())
+                    x = upsample_vertical_avx2(row0, row1, dst0, dst1, doubled_width);
 #endif
                 for (; x < doubled_width; ++x) {
                     dst0[x] = row0[x];
@@ -601,9 +619,6 @@ static void copy_and_upsample_2x(float *dst,
             }
         }
     }
-#endif
-#if defined(COLITE_VLFEAT_ENABLE_AVX2)
-    _mm256_zeroupper();
 #endif
 }
 
@@ -645,7 +660,8 @@ static VlSiftKeypoint *append_keypoint(VlSiftFilt *f)
 }
 
 #if defined(COLITE_VLFEAT_ENABLE_AVX2)
-static inline int extrema_mask8_avx2(const float *pt, int yo, int so,
+COLITE_AVX2_FUNCTION
+static int extrema_mask8_avx2(const float *pt, int yo, int so,
                                      float pos_thresh, float neg_thresh)
 {
     const __m256 v = _mm256_loadu_ps(pt);
@@ -692,7 +708,9 @@ static inline int extrema_mask8_avx2(const float *pt, int yo, int so,
 
 #undef UPDATE_EXTREMA_MASK
 
-    return _mm256_movemask_ps(_mm256_or_ps(gt, lt));
+    const int mask = _mm256_movemask_ps(_mm256_or_ps(gt, lt));
+    _mm256_zeroupper();
+    return mask;
 }
 #endif
 
@@ -708,22 +726,23 @@ static void scan_extrema_row(const float *dog,
     int x = 1;
 
 #if defined(COLITE_VLFEAT_ENABLE_AVX2)
-    for (; x + 8 <= w - 1; x += 8) {
-        const float *pt = dog + x + yo * y + so * (s - s_min);
-        const int mask = extrema_mask8_avx2(
-            pt, yo, so, (float)(+0.8 * peak_thresh), (float)(-0.8 * peak_thresh));
-        int bit;
-        for (bit = 0; bit < 8; ++bit) {
-            if (mask & (1 << bit)) {
-                VlSiftKeypoint candidate = {};
-                candidate.ix = x + bit;
-                candidate.iy = y;
-                candidate.is = s;
-                row_out.push_back(candidate);
+    if (colite::cpu_internal::Avx2FmaAvailable()) {
+        for (; x + 8 <= w - 1; x += 8) {
+            const float *pt = dog + x + yo * y + so * (s - s_min);
+            const int mask = extrema_mask8_avx2(
+                pt, yo, so, (float)(+0.8 * peak_thresh), (float)(-0.8 * peak_thresh));
+            int bit;
+            for (bit = 0; bit < 8; ++bit) {
+                if (mask & (1 << bit)) {
+                    VlSiftKeypoint candidate = {};
+                    candidate.ix = x + bit;
+                    candidate.iy = y;
+                    candidate.is = s;
+                    row_out.push_back(candidate);
+                }
             }
         }
     }
-    _mm256_zeroupper();
 #endif
 
     for (; x < w - 1; ++x) {
@@ -1327,22 +1346,23 @@ int vl_sift_detect(VlSiftFilt *f)
         for (y = 1; y < h - 1; ++y) {
             x = 1;
 #if defined(COLITE_VLFEAT_ENABLE_AVX2)
-            for (; x + 8 <= w - 1; x += 8) {
-                int mask, bit;
-                pt = dog + xo * x + yo * y + so * (s - s_min);
-                mask = extrema_mask8_avx2(pt, yo, so,
-                    (float)(+0.8 * tp), (float)(-0.8 * tp));
-                for (bit = 0; bit < 8; ++bit) {
-                    if (mask & (1 << bit)) {
-                        k = append_keypoint(f);
-                        if (!k) return VL_ERR_ALLOC;
-                        k->ix = x + bit;
-                        k->iy = y;
-                        k->is = s;
+            if (colite::cpu_internal::Avx2FmaAvailable()) {
+                for (; x + 8 <= w - 1; x += 8) {
+                    int mask, bit;
+                    pt = dog + xo * x + yo * y + so * (s - s_min);
+                    mask = extrema_mask8_avx2(pt, yo, so,
+                        (float)(+0.8 * tp), (float)(-0.8 * tp));
+                    for (bit = 0; bit < 8; ++bit) {
+                        if (mask & (1 << bit)) {
+                            k = append_keypoint(f);
+                            if (!k) return VL_ERR_ALLOC;
+                            k->ix = x + bit;
+                            k->iy = y;
+                            k->is = s;
+                        }
                     }
                 }
             }
-            _mm256_zeroupper();
 #endif
             for (; x < w - 1; ++x) {
                 pt = dog + xo * x + yo * y + so * (s - s_min);
@@ -1460,7 +1480,7 @@ static inline void save_gradient_sample(float *grad, float gx, float gy)
 }
 
 #if defined(COLITE_VLFEAT_ENABLE_AVX2)
-static inline __m256 vl_fast_sqrt_avx2(__m256 x)
+static COLITE_AVX2_INLINE __m256 vl_fast_sqrt_avx2(__m256 x)
 {
     const __m256 tiny = _mm256_set1_ps(1e-8f);
     const __m256 half = _mm256_set1_ps(0.5f);
@@ -1480,7 +1500,7 @@ static inline __m256 vl_fast_sqrt_avx2(__m256 x)
     return _mm256_blendv_ps(zero, _mm256_mul_ps(x, y), active);
 }
 
-static inline __m256 vl_fast_atan2_avx2(__m256 y, __m256 x)
+static COLITE_AVX2_INLINE __m256 vl_fast_atan2_avx2(__m256 y, __m256 x)
 {
     const __m256 signmask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
     const __m256 abs_y = _mm256_add_ps(_mm256_and_ps(y, signmask),
@@ -1506,7 +1526,7 @@ static inline __m256 vl_fast_atan2_avx2(__m256 y, __m256 x)
     return _mm256_blendv_ps(angle, _mm256_sub_ps(zero, angle), yneg);
 }
 
-static inline void store_gradient8(float *grad, __m256 mod, __m256 angle)
+static COLITE_AVX2_INLINE void store_gradient8(float *grad, __m256 mod, __m256 angle)
 {
     const __m256 lo = _mm256_unpacklo_ps(mod, angle);
     const __m256 hi = _mm256_unpackhi_ps(mod, angle);
@@ -1514,6 +1534,40 @@ static inline void store_gradient8(float *grad, __m256 mod, __m256 angle)
     const __m256 out1 = _mm256_permute2f128_ps(lo, hi, 0x31);
     _mm256_storeu_ps(grad, out0);
     _mm256_storeu_ps(grad + 8, out1);
+}
+#endif
+
+#if defined(COLITE_VLFEAT_ENABLE_AVX2)
+COLITE_AVX2_FUNCTION
+static int gradient_inner_avx2(const float* up, const float* cur,
+                               const float* down, float* g, int w)
+{
+    int x = 1;
+    for (; x + 8 <= w - 1; x += 8) {
+        // 中间行的中间像素全部是连续访问，8 个像素批量计算梯度幅值和方向。
+        const __m256 gx = _mm256_mul_ps(_mm256_set1_ps(0.5f),
+            _mm256_sub_ps(_mm256_loadu_ps(cur + x + 1),
+                          _mm256_loadu_ps(cur + x - 1)));
+        const __m256 gy = _mm256_mul_ps(_mm256_set1_ps(0.5f),
+            _mm256_sub_ps(_mm256_loadu_ps(down + x),
+                          _mm256_loadu_ps(up + x)));
+        float gx_values[8];
+        float gy_values[8];
+        int lane;
+        _mm256_storeu_ps(gx_values, gx);
+        _mm256_storeu_ps(gy_values, gy);
+        /*
+         * VLFeat's scalar fast sqrt/atan2 are part of its numerical
+         * contract. Reusing them per lane keeps orientations and
+         * descriptors reference-compatible; AVX2 still computes the
+         * central differences and the heavier pyramid kernels.
+         */
+        for (lane = 0; lane < 8; ++lane)
+            save_gradient_sample(g + 2*(x + lane),
+                                 gx_values[lane], gy_values[lane]);
+    }
+    _mm256_zeroupper();
+    return x;
 }
 #endif
 
@@ -1565,30 +1619,8 @@ static void update_gradient_row(const float *COLITE_RESTRICT src,
         x = 1;
 
 #if defined(COLITE_VLFEAT_ENABLE_AVX2)
-        for (; x + 8 <= w - 1; x += 8) {
-            // 中间行的中间像素全部是连续访问，8 个像素批量计算梯度幅值和方向。
-            const __m256 gx = _mm256_mul_ps(_mm256_set1_ps(0.5f),
-                _mm256_sub_ps(_mm256_loadu_ps(cur + x + 1),
-                              _mm256_loadu_ps(cur + x - 1)));
-            const __m256 gy = _mm256_mul_ps(_mm256_set1_ps(0.5f),
-                _mm256_sub_ps(_mm256_loadu_ps(down + x),
-                              _mm256_loadu_ps(up + x)));
-            float gx_values[8];
-            float gy_values[8];
-            int lane;
-            _mm256_storeu_ps(gx_values, gx);
-            _mm256_storeu_ps(gy_values, gy);
-            /*
-             * VLFeat's scalar fast sqrt/atan2 are part of its numerical
-             * contract. Reusing them per lane keeps orientations and
-             * descriptors reference-compatible; AVX2 still computes the
-             * central differences and the heavier pyramid kernels.
-             */
-            for (lane = 0; lane < 8; ++lane)
-                save_gradient_sample(g + 2*(x + lane),
-                                     gx_values[lane], gy_values[lane]);
-        }
-        _mm256_zeroupper();
+        if (colite::cpu_internal::Avx2FmaAvailable())
+            x = gradient_inner_avx2(up, cur, down, g, w);
 #endif
 
         for (; x < w - 1; ++x)
@@ -1683,36 +1715,44 @@ void vl_sift_update_gradient_for_detected_keypoints(VlSiftFilt *f)
 }
 
 /* ===== Normalize histogram ===== */
+#if defined(COLITE_VLFEAT_ENABLE_AVX2)
+COLITE_AVX2_FUNCTION
+static float normalize_histogram_128_avx2(float* begin)
+{
+    __m256 sum0 = _mm256_setzero_ps();
+    __m256 sum1 = _mm256_setzero_ps();
+    int i;
+    for (i = 0; i < VL_SIFT_DESCR_LEN; i += 16) {
+        const __m256 v0 = _mm256_loadu_ps(begin + i);
+        const __m256 v1 = _mm256_loadu_ps(begin + i + 8);
+        sum0 = _mm256_add_ps(sum0, _mm256_mul_ps(v0, v0));
+        sum1 = _mm256_add_ps(sum1, _mm256_mul_ps(v1, v1));
+    }
+    {
+        const __m256 sum = _mm256_add_ps(sum0, sum1);
+        __m128 total = _mm_add_ps(_mm256_castps256_ps128(sum),
+                                 _mm256_extractf128_ps(sum, 1));
+        total = _mm_hadd_ps(total, total);
+        total = _mm_hadd_ps(total, total);
+        {
+            const float norm = sqrtf(_mm_cvtss_f32(total)) + VL_EPSILON_F;
+            const __m256 vnorm = _mm256_set1_ps(norm);
+            for (i = 0; i < VL_SIFT_DESCR_LEN; i += 8) {
+                const __m256 v = _mm256_loadu_ps(begin + i);
+                _mm256_storeu_ps(begin + i, _mm256_div_ps(v, vnorm));
+            }
+            _mm256_zeroupper();
+            return norm;
+        }
+    }
+}
+#endif
+
 static float normalize_histogram(float *begin, float *end)
 {
 #if defined(COLITE_VLFEAT_ENABLE_AVX2)
-    if (end - begin == VL_SIFT_DESCR_LEN) {
-        __m256 sum0 = _mm256_setzero_ps();
-        __m256 sum1 = _mm256_setzero_ps();
-        int i;
-        for (i = 0; i < VL_SIFT_DESCR_LEN; i += 16) {
-            const __m256 v0 = _mm256_loadu_ps(begin + i);
-            const __m256 v1 = _mm256_loadu_ps(begin + i + 8);
-            sum0 = _mm256_add_ps(sum0, _mm256_mul_ps(v0, v0));
-            sum1 = _mm256_add_ps(sum1, _mm256_mul_ps(v1, v1));
-        }
-        {
-            const __m256 sum = _mm256_add_ps(sum0, sum1);
-            __m128 total = _mm_add_ps(_mm256_castps256_ps128(sum),
-                                     _mm256_extractf128_ps(sum, 1));
-            total = _mm_hadd_ps(total, total);
-            total = _mm_hadd_ps(total, total);
-            {
-                const float norm = sqrtf(_mm_cvtss_f32(total)) + VL_EPSILON_F;
-                const __m256 vnorm = _mm256_set1_ps(norm);
-                for (i = 0; i < VL_SIFT_DESCR_LEN; i += 8) {
-                    const __m256 v = _mm256_loadu_ps(begin + i);
-                    _mm256_storeu_ps(begin + i, _mm256_div_ps(v, vnorm));
-                }
-                return norm;
-            }
-        }
-    }
+    if (end - begin == VL_SIFT_DESCR_LEN && colite::cpu_internal::Avx2FmaAvailable())
+        return normalize_histogram_128_avx2(begin);
 #endif
     float *iter;
     float norm = 0.0f;
@@ -1728,9 +1768,10 @@ static float normalize_histogram(float *begin, float *end)
     return norm;
 }
 
-static void truncate_histogram_128(float *descr, float limit)
-{
 #if defined(COLITE_VLFEAT_ENABLE_AVX2)
+COLITE_AVX2_FUNCTION
+static void truncate_histogram_128_avx2(float* descr, float limit)
+{
     int i;
     const __m256 vmax = _mm256_set1_ps(limit);
     /* descriptor 是连续 128 个 float，AVX2 一次截断 8 个 bin，避免标量分支。 */
@@ -1738,12 +1779,22 @@ static void truncate_histogram_128(float *descr, float limit)
         __m256 v = _mm256_loadu_ps(descr + i);
         _mm256_storeu_ps(descr + i, _mm256_min_ps(v, vmax));
     }
-#else
+    _mm256_zeroupper();
+}
+#endif
+
+static void truncate_histogram_128(float *descr, float limit)
+{
+#if defined(COLITE_VLFEAT_ENABLE_AVX2)
+    if (colite::cpu_internal::Avx2FmaAvailable()) {
+        truncate_histogram_128_avx2(descr, limit);
+        return;
+    }
+#endif
     int i;
     for (i = 0; i < VL_SIFT_DESCR_LEN; ++i) {
         if (descr[i] > limit) descr[i] = limit;
     }
-#endif
 }
 
 /* ===== Orientations ===== */
@@ -1998,9 +2049,6 @@ void vl_sift_calc_keypoint_descriptor(VlSiftFilt *f,
             normalize_histogram(descr, descr + VL_SIFT_NBO*VL_SIFT_NBP*VL_SIFT_NBP);
         }
     }
-#if defined(COLITE_VLFEAT_ENABLE_AVX2)
-    _mm256_zeroupper();
-#endif
 }
 
 /* ===== Raw descriptor ===== */
@@ -2110,9 +2158,6 @@ void vl_sift_calc_raw_descriptor(const VlSiftFilt *f,
             normalize_histogram(descr, descr + VL_SIFT_NBO*VL_SIFT_NBP*VL_SIFT_NBP);
         }
     }
-#if defined(COLITE_VLFEAT_ENABLE_AVX2)
-    _mm256_zeroupper();
-#endif
 }
 
 /* ===== Keypoint init from position and scale ===== */

@@ -17,6 +17,7 @@
 #include <Eigen/Core>
 #include <flann/flann.hpp>
 
+#include "../core/cpu_features.h"
 #include "descriptor_matcher_cuda.h"
 
 namespace colite {
@@ -93,17 +94,19 @@ DescriptorByteMatrix QuantizeDescriptors(const DescriptorMatrix& descriptors) {
   return quantized;
 }
 
-#if defined(COLITE_ENABLE_AVX2) && defined(__GNUC__)
-__attribute__((target("avx2")))
-#endif
-int DotProduct(const DescriptorByteMatrix& descriptors1,
-               const Eigen::Index row1,
-               const DescriptorByteMatrix& descriptors2,
-               const Eigen::Index row2) {
+int DotProductScalar(const std::uint8_t* lhs, const std::uint8_t* rhs,
+                     Eigen::Index dimensions) {
+  int dot_product = 0;
+  for (Eigen::Index col = 0; col < dimensions; ++col) {
+    dot_product += static_cast<int>(lhs[col]) * static_cast<int>(rhs[col]);
+  }
+  return dot_product;
+}
+
 #if defined(COLITE_ENABLE_AVX2)
-  const std::uint8_t* lhs = descriptors1.row(row1).data();
-  const std::uint8_t* rhs = descriptors2.row(row2).data();
-  const Eigen::Index dimensions = descriptors1.cols();
+COLITE_AVX2_FUNCTION
+int DotProductAvx2(const std::uint8_t* lhs, const std::uint8_t* rhs,
+                   Eigen::Index dimensions) {
   Eigen::Index col = 0;
   __m256i accumulator = _mm256_setzero_si256();
   for (; col + 32 <= dimensions; col += 32) {
@@ -133,15 +136,17 @@ int DotProduct(const DescriptorByteMatrix& descriptors1,
   for (; col < dimensions; ++col) {
     dot_product += static_cast<int>(lhs[col]) * static_cast<int>(rhs[col]);
   }
+  _mm256_zeroupper();
   return dot_product;
-#else
-  int dot_product = 0;
-  for (Eigen::Index col = 0; col < descriptors1.cols(); ++col) {
-    dot_product += static_cast<int>(descriptors1(row1, col)) *
-                   static_cast<int>(descriptors2(row2, col));
-  }
-  return dot_product;
+}
 #endif
+
+using DescriptorDot = int (*)(const std::uint8_t*, const std::uint8_t*, Eigen::Index);
+DescriptorDot SelectDescriptorDot() {
+#if defined(COLITE_ENABLE_AVX2)
+  if (cpu_internal::Avx2FmaAvailable()) return DotProductAvx2;
+#endif
+  return DotProductScalar;
 }
 
 std::vector<int> FindBestMatchesOneWayBruteForce(
@@ -152,6 +157,7 @@ std::vector<int> FindBestMatchesOneWayBruteForce(
   const float inv_sq_descriptor_norm =
       static_cast<float>(1.0 / kSqSiftDescriptorNorm);
 
+  const auto dot = SelectDescriptorDot();
   std::vector<int> matches(static_cast<std::size_t>(query_descriptors.rows()),
                            -1);
 
@@ -163,9 +169,9 @@ std::vector<int> FindBestMatchesOneWayBruteForce(
 
     for (Eigen::Index train_idx = 0; train_idx < train_descriptors.rows();
          ++train_idx) {
-      const int dot_product =
-          DotProduct(query_descriptors, query_idx, train_descriptors,
-                     train_idx);
+      const int dot_product = dot(query_descriptors.row(query_idx).data(),
+                                  train_descriptors.row(train_idx).data(),
+                                  query_descriptors.cols());
       if (dot_product > best_dot_product) {
         best_train_idx = static_cast<int>(train_idx);
         second_best_dot_product = best_dot_product;
@@ -362,6 +368,7 @@ std::vector<int> FindBestMatchesOneWayGuided(
     const DescriptorMatchingOptions& options) {
   const float inv_sq_descriptor_norm =
       static_cast<float>(1.0 / kSqSiftDescriptorNorm);
+  const auto dot = SelectDescriptorDot();
   std::vector<int> matches(
       static_cast<std::size_t>(query_descriptors.rows()), -1);
   for (int query_idx = 0; query_idx < query_descriptors.rows(); ++query_idx) {
@@ -375,8 +382,9 @@ std::vector<int> FindBestMatchesOneWayGuided(
          ++candidate_idx) {
       const int train_idx =
           candidates.indices[static_cast<std::size_t>(candidate_idx)];
-      const int dot_product = DotProduct(query_descriptors, query_idx,
-                                         train_descriptors, train_idx);
+      const int dot_product = dot(query_descriptors.row(query_idx).data(),
+                                  train_descriptors.row(train_idx).data(),
+                                  query_descriptors.cols());
       if (dot_product > best_dot_product) {
         best_train_idx = train_idx;
         second_best_dot_product = best_dot_product;
