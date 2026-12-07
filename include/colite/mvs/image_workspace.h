@@ -56,6 +56,8 @@ class MvsImageWorkspace {
   // Independent reads do not touch the LRU and may run concurrently. Useful
   // when a caller already owns a bounded cache of complete stereo views.
   MvsImage ReadImage(ImageId image_id) const;
+  // Target bitmap dimensions computed from the reconstruction and options.
+  cv::Size WorkingImageSize(ImageId image_id) const;
   bool IsCached(ImageId image_id) const;
   std::size_t NumCachedImages() const;
   void ClearCache();

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 
 #include <opencv2/imgcodecs.hpp>
@@ -66,7 +67,7 @@ void MvsImageWorkspace::ClearCache() {
   lru_.clear();
 }
 
-MvsImage MvsImageWorkspace::LoadImage(ImageId image_id) const {
+cv::Size MvsImageWorkspace::WorkingImageSize(ImageId image_id) const {
   if (!reconstruction_.ExistsImage(image_id) ||
       !reconstruction_.IsImageRegistered(image_id)) {
     throw std::invalid_argument("MVS image must exist and be registered.");
@@ -76,6 +77,24 @@ MvsImage MvsImageWorkspace::LoadImage(ImageId image_id) const {
   if (camera.width == 0 || camera.height == 0) {
     throw std::invalid_argument("MVS camera dimensions must be positive.");
   }
+  double scale = std::ldexp(
+      1.0, -static_cast<int>(std::min<std::size_t>(options_.resolution_level, 30)));
+  if (options_.max_image_size > 0) {
+    scale = std::min(scale, static_cast<double>(options_.max_image_size) /
+                               std::max(camera.width, camera.height));
+  }
+  const double width = std::round(camera.width * scale);
+  const double height = std::round(camera.height * scale);
+  if (width > std::numeric_limits<int>::max() ||
+      height > std::numeric_limits<int>::max()) {
+    throw std::invalid_argument("MVS working bitmap exceeds the supported dimensions.");
+  }
+  return {std::max(1, static_cast<int>(width)), std::max(1, static_cast<int>(height))};
+}
+
+MvsImage MvsImageWorkspace::LoadImage(ImageId image_id) const {
+  const cv::Size dimensions = WorkingImageSize(image_id);
+  const Image& image = reconstruction_.GetImage(image_id);
   const std::filesystem::path image_path = ResolveImagePath(image);
 
   if (!options_.load_gray && !options_.load_color) {
@@ -96,42 +115,24 @@ MvsImage MvsImageWorkspace::LoadImage(ImageId image_id) const {
                              image_path.u8string());
   }
 
-  double scale = std::ldexp(
-      1.0, -static_cast<int>(
-               std::min<std::size_t>(options_.resolution_level, 30)));
-  const int original_width =
-      options_.load_gray ? gray_u8.cols : color_bgr.cols;
-  const int original_height =
-      options_.load_gray ? gray_u8.rows : color_bgr.rows;
   cv::Mat resized_u8 = gray_u8;
   cv::Mat resized_color_bgr = color_bgr;
-  if (options_.max_image_size > 0) {
-    const int max_dimension = std::max(camera.width, camera.height);
-    scale = std::min(scale,
-                     static_cast<double>(options_.max_image_size) /
-                         static_cast<double>(max_dimension));
-  }
-  // COLMAP workspaces can contain resized bitmaps while sparse cameras keep
-  // their original dimensions (notably undistorted PINHOLE inputs).
-  const int new_width =
-      std::max(1, static_cast<int>(std::round(camera.width * scale)));
-  const int new_height =
-      std::max(1, static_cast<int>(std::round(camera.height * scale)));
-  if (new_width != original_width || new_height != original_height) {
+  // COLMAP workspaces may contain resized bitmaps while sparse cameras keep
+  // their original dimensions.
+  if (dimensions != (options_.load_gray ? gray_u8 : color_bgr).size()) {
     if (options_.load_gray) {
-      cv::resize(gray_u8, resized_u8, cv::Size(new_width, new_height), 0.0,
-                 0.0, cv::INTER_AREA);
+      cv::resize(gray_u8, resized_u8, dimensions, 0.0, 0.0, cv::INTER_AREA);
     }
     if (options_.load_color) {
-      cv::resize(color_bgr, resized_color_bgr,
-                 cv::Size(new_width, new_height), 0.0, 0.0, cv::INTER_AREA);
+      cv::resize(color_bgr, resized_color_bgr, dimensions, 0.0, 0.0, cv::INTER_AREA);
     }
   }
 
   MvsImage result;
   result.image_id = image_id;
   result.name = image.name;
-  result.scale = static_cast<double>(new_width) / camera.width;
+  result.scale = static_cast<double>(dimensions.width) /
+                 reconstruction_.GetCamera(image.camera_id).width;
   if (options_.load_gray) {
     resized_u8.convertTo(result.gray, CV_32FC1, 1.0 / 255.0);
   }

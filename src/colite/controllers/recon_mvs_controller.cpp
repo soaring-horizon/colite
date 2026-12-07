@@ -2802,7 +2802,7 @@ mvs::StereoFusionSummary FusePersistedStereoMaps(
   fusion_views.reserve(image_summaries.size());
   for (const mvs::ImageMvsSummary* image_summary : image_summaries) {
     if (use_config && !configured_images.count(image_summary->image_id)) continue;
-    const mvs::MvsImage image = workspace.GetImage(image_summary->image_id);
+    const Image& image = reconstruction.GetImage(image_summary->image_id);
     const auto input = ResolveFusionMapInput(output_path, image.name, cli_options);
     const bool has_depth = std::filesystem::exists(input.depth);
     const bool has_normal = std::filesystem::exists(input.normal);
@@ -2819,8 +2819,9 @@ mvs::StereoFusionSummary FusePersistedStereoMaps(
     const auto [map_width, map_height] = mvs::ReadDenseDepthMapSize(input.depth, input.binary);
     // COLMAP caps oversized maps at the working model dimensions, while
     // retaining smaller maps and their independently scaled intrinsics.
+    const cv::Size image_size = workspace.WorkingImageSize(image.id);
     const auto [width, height] = mvs::DenseMapDownsizeShape(
-        map_width, map_height, image.Width(), image.Height());
+        map_width, map_height, image_size.width, image_size.height);
     map_inputs.push_back(input);
     map_shapes.emplace_back(width, height);
     fusion_views.push_back(MakePatchMatchView(
