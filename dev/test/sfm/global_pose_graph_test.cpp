@@ -117,14 +117,20 @@ TEST(GlobalPoseGraphTest, EstimatesCameraCentersFromTranslationDirections) {
   std::map<ImageId, Eigen::Vector3d> centers;
   GlobalPositioningOptions options;
   options.filter_outliers = false;
-  const GlobalPositioningSummary summary = EstimateGlobalCameraCenters(
-      constraints, rotations, 1, options, &centers);
+  for (const double regularization : {1e-3, 1e-10}) {
+    options.scale_regularization = regularization;
+    const auto summary = EstimateGlobalCameraCenters(
+        constraints, rotations, 1, options, &centers);
 
-  ASSERT_TRUE(summary.success);
-  EXPECT_NEAR(centers.at(1).norm(), 0.0, 1e-10);
-  EXPECT_GT(centers.at(2).x(), 0.0);
-  EXPECT_GT(centers.at(3).x(), centers.at(2).x());
-  EXPECT_NEAR(centers.at(2).y(), 0.0, 1e-10);
+    ASSERT_TRUE(summary.success);
+    EXPECT_EQ(summary.num_used_constraints, constraints.size());
+    EXPECT_NEAR(centers.at(1).norm(), 0.0, 1e-10);
+    // When all edges are collinear, the three priors minimize
+    // (x2-1)^2 + (x3-x2-1)^2 + (x3-1)^2.
+    EXPECT_NEAR(centers.at(2).x(), 2.0 / 3.0, 1e-8);
+    EXPECT_NEAR(centers.at(3).x(), 4.0 / 3.0, 1e-8);
+    EXPECT_NEAR(centers.at(2).y(), 0.0, 1e-10);
+  }
 }
 
 TEST(GlobalPoseGraphTest, RefitsRotationsWithoutRejectedEdges) {

@@ -2,10 +2,12 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <queue>
 #include <set>
 #include <stdexcept>
 
+#include <Eigen/SparseCholesky>
 #include <Eigen/SparseQR>
 
 namespace colite {
@@ -44,10 +46,97 @@ void PruneDisconnected(
   }
 }
 
+PositionSolveResult SolveReducedPositions(
+    const std::vector<RelativePoseConstraint>& constraints,
+    const std::vector<bool>& active,
+    const std::vector<Eigen::Vector3d>& directions,
+    const std::map<ImageId, int>& center_offsets,
+    const ImageId anchor,
+    const int dimension,
+    const int num_active,
+    const double scale_regularization) {
+  PositionSolveResult result;
+  std::vector<Eigen::Matrix3d> diagonal(dimension / 3, Eigen::Matrix3d::Zero());
+  std::vector<Eigen::Triplet<double>> coefficients;
+  coefficients.reserve((static_cast<std::size_t>(num_active) + diagonal.size()) * 9);
+  Eigen::VectorXd rhs = Eigen::VectorXd::Zero(dimension);
+  const auto center_offset = [&](ImageId image_id) {
+    return image_id == anchor ? -1 : center_offsets.at(image_id);
+  };
+  for (std::size_t i = 0; i < constraints.size(); ++i) {
+    if (!active[i]) continue;
+    const auto& edge = constraints[i];
+    const auto& direction = directions[i];
+    const double denominator = direction.squaredNorm() + scale_regularization;
+    const Eigen::Matrix3d weight =
+        Eigen::Matrix3d::Identity() - direction * direction.transpose() / denominator;
+    const Eigen::Vector3d prior = (scale_regularization / denominator) * direction;
+    const int first = center_offset(edge.image_id1);
+    const int second = center_offset(edge.image_id2);
+    if (first >= 0) {
+      diagonal[first / 3] += weight;
+      rhs.segment<3>(first) -= prior;
+    }
+    if (second >= 0) {
+      diagonal[second / 3] += weight;
+      rhs.segment<3>(second) += prior;
+    }
+    if (first >= 0 && second >= 0) {
+      const int row = std::max(first, second);
+      const int col = std::min(first, second);
+      for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 3; ++c) {
+          coefficients.emplace_back(row + r, col + c, -weight(r, c));
+        }
+      }
+    }
+  }
+  for (int offset = 0; offset < dimension; offset += 3) {
+    for (int r = 0; r < 3; ++r) {
+      for (int c = 0; c <= r; ++c) {
+        coefficients.emplace_back(offset + r, offset + c, diagonal[offset / 3](r, c));
+      }
+    }
+  }
+  Eigen::SparseMatrix<double> system(dimension, dimension);
+  system.setFromTriplets(coefficients.begin(), coefficients.end());
+  Eigen::SimplicialLDLT<Eigen::SparseMatrix<double>> solver;
+  solver.compute(system);
+  if (solver.info() != Eigen::Success) return result;
+  const auto pivots = solver.vectorD();
+  if (!pivots.allFinite() || pivots.minCoeff() <= 1e-10 * pivots.maxCoeff()) {
+    return result;
+  }
+  const Eigen::VectorXd solution = solver.solve(rhs);
+  const Eigen::VectorXd residual = system.selfadjointView<Eigen::Lower>() * solution - rhs;
+  if (solver.info() != Eigen::Success || !solution.allFinite() ||
+      !residual.allFinite() || residual.norm() > 1e-8 * std::max(1.0, rhs.norm())) {
+    return result;
+  }
+  result.centers.emplace(anchor, Eigen::Vector3d::Zero());
+  for (const auto& [image_id, offset] : center_offsets) {
+    result.centers.emplace(image_id, solution.segment<3>(offset));
+  }
+  result.scales.resize(constraints.size(), 0.0);
+  for (std::size_t i = 0; i < constraints.size(); ++i) {
+    if (!active[i]) continue;
+    const auto& edge = constraints[i];
+    const auto& direction = directions[i];
+    const Eigen::Vector3d delta =
+        result.centers.at(edge.image_id2) - result.centers.at(edge.image_id1);
+    result.scales[i] =
+        (direction.dot(delta) + scale_regularization) /
+        (direction.squaredNorm() + scale_regularization);
+    if (!std::isfinite(result.scales[i])) return {};
+  }
+  result.success = true;
+  return result;
+}
+
 PositionSolveResult SolvePositions(
     const std::vector<RelativePoseConstraint>& constraints,
     const std::vector<bool>& active,
-    const std::map<ImageId, Eigen::Quaterniond>& rotations,
+    const std::vector<Eigen::Vector3d>& directions,
     const ImageId anchor_image_id,
     const double scale_regularization) {
   std::map<ImageId, int> center_offsets;
@@ -65,18 +154,24 @@ PositionSolveResult SolvePositions(
       num_center_parameters += 3;
     }
   }
-  std::vector<int> scale_offsets(constraints.size(), -1);
-  int num_active = 0;
-  for (std::size_t edge_idx = 0; edge_idx < constraints.size(); ++edge_idx) {
-    if (active[edge_idx]) {
-      scale_offsets[edge_idx] = num_center_parameters + num_active++;
-    }
+  const int num_active = static_cast<int>(std::count(active.begin(), active.end(), true));
+  if (num_active == 0 || num_center_parameters == 0) return {};
+  // Each edge minimizes ||delta - s * direction||^2 + lambda * (s - 1)^2.
+  // Eliminate its scale s analytically, then solve for the camera centers.
+  // Use the full least-squares system for weak priors or poor factorizations.
+  if (scale_regularization >= 1e-8) {
+    auto reduced = SolveReducedPositions(
+        constraints, active, directions, center_offsets, anchor_image_id,
+        num_center_parameters, num_active, scale_regularization);
+    if (reduced.success) return reduced;
   }
   PositionSolveResult result;
-  result.scales.assign(constraints.size(), 0.0);
-  if (num_active == 0 || num_center_parameters == 0) {
-    return result;
+  std::vector<int> scale_offsets(constraints.size(), -1);
+  int next_scale_offset = num_center_parameters;
+  for (std::size_t edge_idx = 0; edge_idx < constraints.size(); ++edge_idx) {
+    if (active[edge_idx]) scale_offsets[edge_idx] = next_scale_offset++;
   }
+  result.scales.assign(constraints.size(), 0.0);
   const int rows = 3 * num_active + num_active;
   const int cols = num_center_parameters + num_active;
   Eigen::SparseMatrix<double> system(rows, cols);
@@ -91,9 +186,7 @@ PositionSolveResult SolvePositions(
       continue;
     }
     const RelativePoseConstraint& edge = constraints[edge_idx];
-    const Eigen::Vector3d direction =
-        -(rotations.at(edge.image_id2).conjugate() *
-          edge.cam2_from_cam1.t_cw.normalized());
+    const Eigen::Vector3d& direction = directions[edge_idx];
     for (int axis = 0; axis < 3; ++axis) {
       if (edge.image_id1 != anchor_image_id) {
         coefficients.emplace_back(
@@ -169,24 +262,36 @@ GlobalPositioningSummary EstimateGlobalCameraCenters(
   if (rotations.count(anchor_image_id) == 0 || rotations.size() < 2) {
     return summary;
   }
+  constexpr std::size_t kMaxDimension = std::numeric_limits<int>::max();
+  if (constraints.size() > kMaxDimension / 4 ||
+      rotations.size() > (kMaxDimension - constraints.size()) / 3) {
+    throw std::invalid_argument("Global positioning graph exceeds the supported dimensions");
+  }
   std::vector<bool> active(constraints.size(), false);
+  std::vector<Eigen::Vector3d> directions(constraints.size(), Eigen::Vector3d::Zero());
   for (std::size_t edge_idx = 0; edge_idx < constraints.size(); ++edge_idx) {
-    active[edge_idx] = rotations.count(constraints[edge_idx].image_id1) > 0 &&
-                       rotations.count(constraints[edge_idx].image_id2) > 0 &&
-                       constraints[edge_idx].image_id1 != constraints[edge_idx].image_id2 &&
-                       rotations.at(constraints[edge_idx].image_id1).coeffs().allFinite() &&
-                       rotations.at(constraints[edge_idx].image_id2).coeffs().allFinite() &&
-                       std::abs(rotations.at(constraints[edge_idx].image_id1).norm() - 1.0) < 1e-6 &&
-                       std::abs(rotations.at(constraints[edge_idx].image_id2).norm() - 1.0) < 1e-6 &&
-                       constraints[edge_idx].cam2_from_cam1.t_cw.allFinite() &&
-                       constraints[edge_idx].cam2_from_cam1.t_cw.norm() > 1e-12;
+    const auto& edge = constraints[edge_idx];
+    const auto first = rotations.find(edge.image_id1);
+    const auto second = rotations.find(edge.image_id2);
+    if (first == rotations.end() || second == rotations.end() || first == second ||
+        !first->second.coeffs().allFinite() || !second->second.coeffs().allFinite() ||
+        std::abs(first->second.norm() - 1.0) >= 1e-6 ||
+        std::abs(second->second.norm() - 1.0) >= 1e-6 ||
+        !edge.cam2_from_cam1.t_cw.allFinite()) {
+      continue;
+    }
+    const double length = edge.cam2_from_cam1.t_cw.stableNorm();
+    if (!std::isfinite(length) || length <= 1e-12) continue;
+    directions[edge_idx] =
+        -(second->second.conjugate() * (edge.cam2_from_cam1.t_cw / length));
+    active[edge_idx] = true;
   }
   PruneDisconnected(constraints, anchor_image_id, &active);
   std::vector<double> residuals;
   PositionSolveResult solved;
   for (;;) {
     solved = SolvePositions(
-        constraints, active, rotations, anchor_image_id,
+        constraints, active, directions, anchor_image_id,
         options.scale_regularization);
     if (!solved.success) {
       return summary;
@@ -198,9 +303,7 @@ GlobalPositioningSummary EstimateGlobalCameraCenters(
         continue;
       }
       const RelativePoseConstraint& edge = constraints[edge_idx];
-      const Eigen::Vector3d direction =
-          -(rotations.at(edge.image_id2).conjugate() *
-            edge.cam2_from_cam1.t_cw.normalized());
+      const Eigen::Vector3d& direction = directions[edge_idx];
       const Eigen::Vector3d delta = solved.centers.at(edge.image_id2) -
                                     solved.centers.at(edge.image_id1);
       const double residual = (delta - solved.scales[edge_idx] * direction).norm();
