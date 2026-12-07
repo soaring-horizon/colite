@@ -497,6 +497,32 @@ TEST(MeshSimplificationTest, ReadsTexturedPlyWithFractionalFaceCoordinates) {
   std::filesystem::remove(path);
 }
 
+TEST(MeshSimplificationTest, ReadsPlyElementsInDeclaredOrder) {
+  const auto path =
+      std::filesystem::temp_directory_path() / "colite_mesh_ply_order.ply";
+  {
+    std::ofstream file(path);
+    file << "ply\nformat ascii 1.0\n"
+         << "element metadata 1\nproperty list uchar float values\n"
+         << "element vertex 3\nproperty float x\nproperty float y\nproperty float z\n"
+         << "element edge 1\nproperty int vertex1\nproperty int vertex2\n"
+         << "element face 1\nproperty list uchar int vertex_indices\n"
+         << "property list uchar float texcoord\nend_header\n"
+         << "2 0.25 0.5\n"
+         << "0 0 0\n1 0 0\n0 1 0\n"
+         << "0 1\n"
+         << "3 0 1 2 6 0 0 1 0 0 1\n";
+  }
+  std::vector<Eigen::Vector2f> uvs;
+  const auto mesh = ReadDenseTriangleMeshPly(path, &uvs);
+  ASSERT_EQ(mesh.vertices.size(), 3U);
+  ASSERT_EQ(mesh.triangles.size(), 1U);
+  EXPECT_EQ(mesh.triangles.front(), Eigen::Vector3i(0, 1, 2));
+  ASSERT_EQ(uvs.size(), 3U);
+  EXPECT_EQ(uvs[2], Eigen::Vector2f(0, 1));
+  std::filesystem::remove(path);
+}
+
 TEST(MeshSimplificationTest, ReadsWrittenAsciiPly) {
   const std::filesystem::path root = std::filesystem::temp_directory_path() /
                                      "colite_mesh_simplifier_ply_test";

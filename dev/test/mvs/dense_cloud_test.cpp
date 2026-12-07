@@ -1,5 +1,7 @@
 #include "colite/mvs/dense_cloud.h"
 
+#include <stdexcept>
+
 #include <gtest/gtest.h>
 
 namespace colite::mvs {
@@ -53,6 +55,15 @@ TEST(DenseCloudFilterTest, KeepsOneRepresentativePerVoxel) {
   EXPECT_DOUBLE_EQ(filtered[1].xyz.x(), 0.20);
 }
 
+TEST(DenseCloudFilterTest, RejectsVoxelCoordinatesOutsideTheIntegerDomain) {
+  DenseCloudFilterOptions options;
+  options.min_track_observations = 1;
+  options.voxel_size = 1.0;
+  EXPECT_EQ(FilterDenseCloud({MakePoint(-0x1p63, 0.0, 0.0)}, {}, options).size(), 1U);
+  EXPECT_THROW(FilterDenseCloud({MakePoint(0x1p63, 0.0, 0.0)}, {}, options),
+               std::invalid_argument);
+}
+
 TEST(DenseCloudFilterTest, RemovesCoordinateWiseSpatialTailsWhenRequested) {
   std::vector<FusedPoint> points;
   std::vector<StereoFusionTrack> tracks;
@@ -93,7 +104,13 @@ TEST(DenseCloudMeshingTest, FourCoplanarPointsProduceTwoTriangles) {
   const DenseTriangleMesh mesh = MeshDenseCloud(points, options);
 
   EXPECT_EQ(mesh.vertices.size(), 4U);
-  EXPECT_GE(mesh.triangles.size(), 2U);
+  ASSERT_GE(mesh.triangles.size(), 2U);
+  for (const auto& face : mesh.triangles) {
+    const auto& a = mesh.vertices[face.x()].xyz;
+    const auto& b = mesh.vertices[face.y()].xyz;
+    const auto& c = mesh.vertices[face.z()].xyz;
+    EXPECT_GT((b - a).cross(c - a).z(), 0.0);
+  }
 }
 
 TEST(DenseCloudMeshingTest, RejectsTrianglesWithLongEdges) {

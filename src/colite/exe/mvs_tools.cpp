@@ -79,7 +79,7 @@ std::vector<std::string> AlgorithmArguments(
       result.push_back(argument);
     }
   }
-  result.push_back("@implementation=surface_tools_v11");
+  result.push_back("@implementation=surface_tools_v12");
   return result;
 }
 
