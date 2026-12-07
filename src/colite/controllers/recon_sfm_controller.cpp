@@ -1054,11 +1054,8 @@ std::string ReconFeatureConfigHash(
       {"default_focal_factor", ConfigDouble(options.default_focal_length_factor)}};
   if (!options.aliked_model_path.empty() &&
       std::filesystem::exists(options.aliked_model_path)) {
-    entries.emplace_back("aliked_model_size", std::to_string(
-        std::filesystem::file_size(options.aliked_model_path)));
-    entries.emplace_back("aliked_model_mtime", std::to_string(
-        std::filesystem::last_write_time(options.aliked_model_path)
-            .time_since_epoch().count()));
+    entries.emplace_back("aliked_model_content",
+                         FileContentFingerprint(options.aliked_model_path));
   }
   for (std::size_t idx = 0; idx < options.camera_params.size(); ++idx) {
     entries.emplace_back("camera_param_" + std::to_string(idx),
@@ -1101,11 +1098,8 @@ std::string ReconMatchingConfigHash(
        {"nearby_ratio", ConfigDouble(options.nearby_match_ratio)}};
   if (!options.learned_matcher_model_path.empty() &&
       std::filesystem::exists(options.learned_matcher_model_path)) {
-    entries.emplace_back("learned_model_size", std::to_string(
-        std::filesystem::file_size(options.learned_matcher_model_path)));
-    entries.emplace_back("learned_model_mtime", std::to_string(
-        std::filesystem::last_write_time(options.learned_matcher_model_path)
-            .time_since_epoch().count()));
+    entries.emplace_back("learned_model_content",
+                         FileContentFingerprint(options.learned_matcher_model_path));
   }
   return StableConfigHash(entries);
 }
@@ -1163,6 +1157,14 @@ std::string ReconSparseConfigHash(
         ConfigDouble(options.position_prior_loss_scale)},
        {"position_prior_alignment_max_error",
         ConfigDouble(options.position_prior_alignment_max_error)}};
+  if (!options.input_model_path.empty()) {
+    entries.emplace_back("input_model_content",
+        ColmapModelFingerprint(options.input_model_path, options.input_model_format));
+  }
+  if (options.mapper_type == SfmMapperType::kHierarchical) {
+    entries.emplace_back("hierarchical_workers",
+                         std::to_string(options.hierarchical_num_workers));
+  }
   for (const auto& [name, value] : options.mapper_options) entries.emplace_back(name, value);
   for (const std::string& name : options.ba_refine_camera_param_names) {
     entries.emplace_back("ba_param_" + name, "1");

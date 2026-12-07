@@ -1253,6 +1253,78 @@ TEST(SfmWorkspaceTest, CudaMatcherPipelinePreservesIndependentRawAndGeometryCach
   std::filesystem::remove_all(workspace);
 }
 
+TEST(SfmWorkspaceTest, TransitiveMatchingPreservesAndTracksItsSeedGraph) {
+  const auto root = std::filesystem::temp_directory_path() / "colite_transitive_cache";
+  std::filesystem::remove_all(root);
+  for (const auto backend : {DescriptorMatcherBackend::kBruteForce,
+                             DescriptorMatcherBackend::kCudaBruteForce}) {
+    const bool cuda = backend == DescriptorMatcherBackend::kCudaBruteForce;
+    if (cuda && !IsCudaDescriptorMatcherAvailable()) continue;
+    SCOPED_TRACE(cuda);
+    const auto workspace = root / (cuda ? "cuda" : "cpu");
+    Camera camera;
+    camera.id = 1;
+    camera.model_id = CameraModelId::kPinhole;
+    camera.width = 640;
+    camera.height = 480;
+    camera.params = {500.0, 500.0, 320.0, 240.0};
+    std::vector<Image> images;
+    for (ImageId id = 1; id <= 4; ++id) {
+      Image image;
+      image.id = id;
+      image.camera_id = 1;
+      image.name = std::to_string(id) + ".jpg";
+      images.push_back(image);
+      WriteWorkspaceFeatureSet(workspace, id, MakeTinyFeatures());
+    }
+    WriteWorkspaceCameras(workspace, {camera});
+    WriteWorkspaceImages(workspace, images);
+    MatchGraph seed;
+    TwoViewGeometry geometry;
+    geometry.type = TwoViewGeometry::Type::kCalibratedEssential;
+    geometry.inlier_matches = {{0, 0}, {1, 1}};
+    SetMatches(&seed, 1, 2, geometry.inlier_matches);
+    SetMatches(&seed, 2, 3, geometry.inlier_matches);
+    SetVerifiedGeometry(&seed, 1, 2, geometry);
+    SetVerifiedGeometry(&seed, 2, 3, geometry);
+    WriteWorkspaceMatches(workspace, seed);
+    WriteWorkspaceVerifiedGeometries(workspace, seed);
+
+    controllers::SequentialMatcherControllerOptions options;
+    options.workspace_path = workspace;
+    options.matching_strategy = MatchingStrategy::kTransitive;
+    options.matcher_backend = backend;
+    const auto cold = controllers::SequentialMatcherController(options).Run();
+    ASSERT_TRUE(cold.success);
+    EXPECT_FALSE(cold.raw_match_cache_hit);
+    EXPECT_EQ(cold.num_pairs, 1U);
+    MatchGraph output;
+    ReadWorkspaceMatches(workspace, &output);
+    ReadWorkspaceVerifiedGeometries(workspace, &output);
+    EXPECT_NE(FindMatches(output, 1, 2), nullptr);
+    EXPECT_NE(FindMatches(output, 2, 3), nullptr);
+    EXPECT_NE(FindMatches(output, 1, 3), nullptr);
+    ASSERT_NE(FindVerifiedGeometry(output, 1, 2), nullptr);
+    EXPECT_TRUE(FindVerifiedGeometry(output, 1, 2)->HasUsableCorrespondences());
+
+    const auto warm = controllers::SequentialMatcherController(options).Run();
+    EXPECT_TRUE(warm.raw_match_cache_hit);
+    EXPECT_TRUE(warm.geometry_cache_hit);
+    EXPECT_EQ(warm.descriptor_preparation_seconds, 0.0);
+
+    SetVerifiedGeometry(&output, 3, 4, geometry);
+    WriteWorkspaceVerifiedGeometries(workspace, output);
+    const auto reseeded = controllers::SequentialMatcherController(options).Run();
+    EXPECT_FALSE(reseeded.raw_match_cache_hit);
+    EXPECT_FALSE(reseeded.geometry_cache_hit);
+    EXPECT_EQ(reseeded.num_pairs, 1U);
+    output.matches.clear();
+    ReadWorkspaceMatches(workspace, &output);
+    EXPECT_NE(FindMatches(output, 2, 4), nullptr);
+  }
+  std::filesystem::remove_all(root);
+}
+
 TEST(SfmWorkspaceTest, SequentialMatcherReusesRawAndGeometryCaches) {
   const std::filesystem::path workspace =
       std::filesystem::temp_directory_path() / "colite_match_cache_test";

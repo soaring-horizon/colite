@@ -118,6 +118,17 @@ std::string MapperConfigHash(const MapperControllerOptions& options) {
     entries.emplace_back("global_rotation_error", SfmNumberKey(g.rotation_averaging.max_relative_rotation_error_deg));
     entries.emplace_back("global_direction_error", SfmNumberKey(g.positioning.max_direction_residual));
     entries.emplace_back("global_filter_outliers", g.positioning.filter_outliers ? "1" : "0");
+    entries.emplace_back("global_min_median_angle", SfmNumberKey(g.view_graph.min_median_triangulation_angle_deg));
+    entries.emplace_back("global_calibrated_only", g.view_graph.calibrated_only ? "1" : "0");
+    entries.emplace_back("global_cycle_support", std::to_string(g.view_graph.min_rotation_cycle_support));
+    entries.emplace_back("global_rotation_convergence", SfmNumberKey(g.rotation_averaging.convergence_threshold_deg));
+    entries.emplace_back("global_scale_regularization", SfmNumberKey(g.positioning.scale_regularization));
+    entries.emplace_back("global_min_registered", std::to_string(g.min_num_registered_images));
+    entries.emplace_back("global_min_points", std::to_string(g.min_num_points3d));
+    entries.emplace_back("global_fixed_rotation_ba", g.run_fixed_rotation_bundle_adjustment ? "1" : "0");
+    entries.emplace_back("global_retriangulate", g.run_retriangulation ? "1" : "0");
+    entries.emplace_back("global_filter", g.run_observation_filter ? "1" : "0");
+    entries.emplace_back("global_ba", g.run_bundle_adjustment ? "1" : "0");
   }
   if (!options.input_model_path.empty()) {
     entries.emplace_back("input_model", options.input_model_path.lexically_normal().generic_u8string());

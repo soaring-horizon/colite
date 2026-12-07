@@ -211,9 +211,27 @@ int RunReconAuto(const std::vector<std::string>& raw_args,
       ImageMaskOptions masks;
       if (values.count("--sfm.ImageReader.mask_path")) masks.mask_path = values.at("--sfm.ImageReader.mask_path");
       if (values.count("--sfm.ImageReader.camera_mask_path")) masks.camera_mask_path = values.at("--sfm.ImageReader.camera_mask_path");
-      if (!stage.dry_run && !masks.Empty()) {
-        identity_arguments.push_back("@image_masks=" +
-            FeatureMasks(images, ListImageFiles(images), masks).Fingerprint());
+      if (!stage.dry_run) {
+        if (!masks.Empty()) {
+          identity_arguments.push_back("@image_masks=" +
+              FeatureMasks(images, ListImageFiles(images), masks).Fingerprint());
+        }
+        for (const char* name : {"--sfm.AlikedExtraction.n16rot_model_path",
+                                 "--sfm.AlikedExtraction.n32_model_path",
+                                 "--sfm.SiftMatching.lightglue_model_path",
+                                 "--sfm.AlikedMatching.lightglue_model_path"}) {
+          const auto it = values.find(name);
+          if (it != values.end() && !it->second.empty()) {
+            identity_arguments.push_back(std::string(name) + "@contents=" +
+                FileContentFingerprint(std::filesystem::u8path(it->second)));
+          }
+        }
+        if (const auto model = values.find("--sfm.input_path"); model != values.end()) {
+          const auto format = values.find("--sfm.Colite.input_format");
+          identity_arguments.push_back("@input_model=" +
+              ColmapModelFingerprint(std::filesystem::u8path(model->second),
+                  ColmapModelFormatFromString(format == values.end() ? "auto" : format->second)));
+        }
       }
       const ColmapModelFormat sfm_format = ColmapModelFormatFromString(
           values.count("--sfm.Colite.output_format")

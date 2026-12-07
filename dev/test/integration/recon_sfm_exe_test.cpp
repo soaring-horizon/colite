@@ -187,6 +187,34 @@ TEST(ReconSfmExeTest, CacheInvalidationFollowsStageDependencies) {
   EXPECT_NE(triangulation.sparse, baseline.sparse);
 }
 
+TEST(ReconSfmExeTest, CacheTracksLearnedModelContentsByStage) {
+  const auto root =
+      std::filesystem::temp_directory_path() / "colite_sfm_resource_fingerprints";
+  std::filesystem::create_directories(root);
+  controllers::ReconSfmControllerOptions options;
+  options.aliked_model_path = root / "extractor.onnx";
+  options.learned_matcher_model_path = root / "matcher.onnx";
+  std::ofstream(options.aliked_model_path) << "old";
+  std::ofstream(options.learned_matcher_model_path) << "old";
+  const auto baseline = controllers::BuildReconSfmCacheIdentity(options, {});
+  const auto replace = [](const std::filesystem::path& path) {
+    const auto modified = std::filesystem::last_write_time(path);
+    std::ofstream(path) << "new";
+    std::filesystem::last_write_time(path, modified);
+  };
+  replace(options.learned_matcher_model_path);
+  const auto matcher = controllers::BuildReconSfmCacheIdentity(options, {});
+  EXPECT_EQ(matcher.features, baseline.features);
+  EXPECT_NE(matcher.matching, baseline.matching);
+  EXPECT_NE(matcher.frontend, baseline.frontend);
+  EXPECT_NE(matcher.sparse, baseline.sparse);
+  replace(options.aliked_model_path);
+  const auto extractor = controllers::BuildReconSfmCacheIdentity(options, {});
+  EXPECT_NE(extractor.features, matcher.features);
+  EXPECT_NE(extractor.matching, matcher.matching);
+  std::filesystem::remove_all(root);
+}
+
 class ReconSfmRawCacheTest : public ::testing::TestWithParam<bool> {};
 
 TEST_P(ReconSfmRawCacheTest, SeparatesRawGeometryAndRepairsDamagedCheckpoints) {

@@ -162,6 +162,16 @@ std::vector<std::pair<std::string, std::string>> RawMatchCacheEntries(
   return entries;
 }
 
+std::string MatchingGraphFingerprint(const std::filesystem::path& workspace) {
+  std::vector<std::pair<std::string, std::string>> entries;
+  for (const char* name : {"raw_matches.tsv", "verified_matches.tsv"}) {
+    const auto path = WorkspaceMatchesPath(workspace) / name;
+    entries.emplace_back(name, std::filesystem::exists(path)
+                                   ? FileContentFingerprint(path) : "missing");
+  }
+  return StableConfigHash(entries);
+}
+
 std::vector<std::pair<std::string, std::string>> GeometryCacheEntries(
     const SequentialMatcherControllerOptions& options,
     const std::string& raw_match_hash) {
@@ -239,8 +249,28 @@ SequentialMatcherControllerSummary SequentialMatcherController::Run() const {
   auto elapsed = [](Clock::time_point start) { return std::chrono::duration<double>(Clock::now() - start).count(); };
   const std::string feature_hash =
       CurrentFeatureCacheHash(options_.workspace_path, images);
-  const std::string raw_match_hash =
+  std::string raw_match_hash =
       StableConfigHash(RawMatchCacheEntries(options_, images, feature_hash));
+  const bool transitive = options_.matching_strategy == MatchingStrategy::kTransitive;
+  std::string transitive_config_hash;
+  std::string transitive_seed;
+  if (transitive) {
+    transitive_config_hash = StableConfigHash(GeometryCacheEntries(options_, raw_match_hash));
+    transitive_seed = MatchingGraphFingerprint(options_.workspace_path);
+    const auto previous =
+        ReadWorkspaceCacheMetadata(options_.workspace_path, "transitive");
+    const auto output = previous.values.find("output_graph");
+    const auto seed = previous.values.find("seed_graph");
+    // A repeat may see this stage's own output at the canonical paths. Reuse
+    // its original seed identity only while those published bytes match.
+    if (previous.config_hash == transitive_config_hash &&
+        output != previous.values.end() && output->second == transitive_seed &&
+        seed != previous.values.end() && !seed->second.empty()) {
+      transitive_seed = seed->second;
+    }
+    raw_match_hash = StableConfigHash({
+        {"matching_config", raw_match_hash}, {"seed_graph", transitive_seed}});
+  }
   const std::string geometry_hash =
       StableConfigHash(GeometryCacheEntries(options_, raw_match_hash));
   const auto cached_num_pairs = ReadCacheSizeValue(
@@ -249,8 +279,7 @@ SequentialMatcherControllerSummary SequentialMatcherController::Run() const {
       options_.workspace_path, "geometry", geometry_hash);
 
   const bool needs_descriptors = !cached_num_pairs.has_value() ||
-      (!geometry_cache_valid && options_.guided_matching) ||
-      options_.matching_strategy == MatchingStrategy::kTransitive;
+      (!geometry_cache_valid && options_.guided_matching);
   if (needs_descriptors) {
     const auto load_start = Clock::now();
     if (options_.matcher_type == FeatureMatcherType::kSiftBruteForce &&
@@ -276,8 +305,8 @@ SequentialMatcherControllerSummary SequentialMatcherController::Run() const {
     ReadWorkspaceFeatureSets(options_.workspace_path, &graph, WorkspaceFeatureLoading::kDeferredDescriptors);
     summary.feature_loading_seconds = elapsed(load_start);
   }
-  if (options_.matching_strategy == MatchingStrategy::kTransitive) {
-    ReadWorkspaceMatches(options_.workspace_path, &graph);
+  if (transitive && (!cached_num_pairs || !geometry_cache_valid)) {
+    if (!cached_num_pairs) ReadWorkspaceMatches(options_.workspace_path, &graph);
     ReadWorkspaceVerifiedGeometries(options_.workspace_path, &graph);
   }
 
@@ -383,7 +412,7 @@ SequentialMatcherControllerSummary SequentialMatcherController::Run() const {
     std::vector<std::vector<FeatureMatch>> pair_matches(pairs.size());
     if (options_.matcher_type == FeatureMatcherType::kSiftBruteForce &&
         options_.matcher_backend == DescriptorMatcherBackend::kCudaBruteForce &&
-        !geometry_cache_valid) {
+        !geometry_cache_valid && !transitive) {
       SiftMatchingPipelineOptions pipeline_options;
       pipeline_options.retain_matches = false;
       pipeline_options.matching = matching_options;
@@ -394,6 +423,7 @@ SequentialMatcherControllerSummary SequentialMatcherController::Run() const {
       pipeline_options.guided.min_inlier_gain = options_.guided_min_inlier_gain;
       pipeline_options.guided.relaxed_matching = matching_options;
       pipeline_options.guided.relaxed_matching.max_ratio = options_.guided_match_ratio;
+      pipeline_options.guided.verification = options_.two_view_geometry;
       pipeline_options.guided.guided_matching.max_sampson_error_px = options_.two_view_geometry.max_error_px;
       std::vector<ImageId> image_ids;
       for (const auto& image : images) image_ids.push_back(image.id);
@@ -526,6 +556,16 @@ SequentialMatcherControllerSummary SequentialMatcherController::Run() const {
     summary.geometry_cache_hit = true;
   } else {
     if (!summary.frontend_pipeline_used) {
+      std::map<ImagePair, TwoViewGeometry> seed_geometries;
+      if (transitive) {
+        // The raw graph has already been saved. Keep verified seed edges
+        // intact while the verifier and guided re-search process new pairs.
+        for (auto& [pair, geometry] : graph.verified_geometries) {
+          if (!geometry.HasUsableCorrespondences()) continue;
+          seed_geometries.emplace(pair, std::move(geometry));
+          graph.matches.erase(pair);
+        }
+      }
       const auto verify_start = Clock::now();
       VerifyMatchGraphGeometries(cameras_by_image, &graph, geometry_options);
       summary.geometry_verification_seconds = elapsed(verify_start);
@@ -545,6 +585,7 @@ SequentialMatcherControllerSummary SequentialMatcherController::Run() const {
                                  prepared_features.empty() ? nullptr : &prepared_features);
         summary.guided_matching_seconds = elapsed(guided_start);
       }
+      graph.verified_geometries.merge(seed_geometries);
     }
     prepared_features.clear();
     ReleaseDescriptorMatcherWorkspace();
@@ -577,6 +618,14 @@ SequentialMatcherControllerSummary SequentialMatcherController::Run() const {
          {"guided_improved_pairs", std::to_string(
               summary.guided_matching.num_improved_pairs)}},
         {"matches/verified_matches.tsv", "features", "cameras.txt", "images.tsv"});
+  }
+
+  if (transitive && (!summary.raw_match_cache_hit || !summary.geometry_cache_hit)) {
+    WriteWorkspaceCacheMetadata(
+        options_.workspace_path, "transitive", transitive_config_hash,
+        {{"seed_graph", transitive_seed},
+         {"output_graph", MatchingGraphFingerprint(options_.workspace_path)}},
+        {"matches/raw_matches.tsv", "matches/verified_matches.tsv"});
   }
 
   std::filesystem::create_directories(

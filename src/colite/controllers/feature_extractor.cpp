@@ -73,12 +73,8 @@ std::vector<std::pair<std::string, std::string>> FeatureCacheEntries(
                        options.aliked_model_path.lexically_normal().u8string());
   if (!options.aliked_model_path.empty() &&
       std::filesystem::exists(options.aliked_model_path)) {
-    entries.emplace_back("aliked_model_size",
-                         std::to_string(std::filesystem::file_size(
-                             options.aliked_model_path)));
-    entries.emplace_back("aliked_model_mtime",
-                         ToConfigValue(std::filesystem::last_write_time(
-                             options.aliked_model_path)));
+    entries.emplace_back("aliked_model_content",
+                         FileContentFingerprint(options.aliked_model_path));
   }
   entries.emplace_back("num_images", std::to_string(image_paths.size()));
   for (std::size_t i = 0; i < image_paths.size(); ++i) {
