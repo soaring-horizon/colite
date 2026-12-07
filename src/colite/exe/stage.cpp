@@ -43,7 +43,7 @@ std::string FingerprintPaths(
     }
     std::sort(paths.begin(), paths.end());
     for (const auto& path : paths) {
-      HashBytes(&hash, path.lexically_normal().generic_string());
+      HashBytes(&hash, path.lexically_normal().generic_u8string());
       if (std::filesystem::is_regular_file(path, error)) {
         HashBytes(&hash, std::to_string(std::filesystem::file_size(path, error)));
         HashBytes(&hash, std::to_string(
@@ -137,7 +137,7 @@ void WriteManifest(const StageSpec& spec, const std::string& status,
   file.close();
   try {
     if (!file) {
-      throw std::runtime_error("Failed to write stage manifest: " + path.string());
+      throw std::runtime_error("Failed to write stage manifest: " + path.u8string());
     }
     std::filesystem::rename(temporary, path);
   } catch (...) {
@@ -161,7 +161,7 @@ int RunStage(const StageSpec& spec, const StageOptions& options,
              const std::function<int()>& runner, std::ostream& out,
              std::ostream& err) {
   LOG(INFO) << "Stage " << spec.name << ": output="
-            << spec.output_root.string() << " resume="
+            << spec.output_root.u8string() << " resume="
             << (options.resume ? 1 : 0) << " force="
             << (options.force ? 1 : 0) << " dry_run="
             << (options.dry_run ? 1 : 0);

@@ -11,6 +11,7 @@
 
 #include <opencv2/imgcodecs.hpp>
 
+#include "colite/io/image_reader.h"
 #include "colite/io/ply_texture_path.h"
 #include "colite/mvs/meshing.h"
 
@@ -99,7 +100,7 @@ void WriteTexturedTriangleMesh(const std::filesystem::path& directory,
   }
   stream.close();
   if (!stream) throw std::runtime_error("Failed to finish textured PLY");
-  if (!cv::imwrite((directory / "texture.png").string(), mesh.texture_atlas)) {
+  if (!WriteImageFile(directory / "texture.png", mesh.texture_atlas)) {
     throw std::runtime_error("Failed to write texture atlas");
   }
   if (write_obj) WriteTexturedObj(directory, mesh);

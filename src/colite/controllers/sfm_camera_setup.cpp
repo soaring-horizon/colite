@@ -29,7 +29,7 @@ ImageMetadata ReadImageMetadata(const std::filesystem::path& image_path,
                                 const SfmCameraSetupOptions& options) {
   const cv::Size image_size = ReadImageSizeWithExifOrientation(image_path);
   if (image_size.empty()) {
-    throw std::runtime_error("Failed to read image: " + image_path.string());
+    throw std::runtime_error("Failed to read image: " + image_path.u8string());
   }
   ImageMetadata metadata;
   metadata.width = static_cast<std::uint32_t>(image_size.width);
@@ -69,9 +69,9 @@ std::string RelativeImageName(const std::filesystem::path& image_path,
           std::filesystem::absolute(image_root).lexically_normal());
   if (relative.empty() ||
       (!relative.empty() && *relative.begin() == "..")) {
-    return image_path.filename().generic_string();
+    return image_path.filename().generic_u8string();
   }
-  return relative.generic_string();
+  return relative.generic_u8string();
 }
 
 std::string AutoCameraKey(const ImageMetadata& metadata,
@@ -233,7 +233,7 @@ SfmCameraSetup BuildSfmCameraSetup(
         break;
       case CameraSharingMode::kPerFolder: {
         const std::string name = RelativeImageName(image_paths[idx], image_root);
-        key = std::filesystem::path(name).parent_path().generic_string();
+        key = std::filesystem::u8path(name).parent_path().generic_u8string();
         break;
       }
       case CameraSharingMode::kPerImage:
@@ -292,7 +292,7 @@ SfmCameraSetup BuildSfmCameraSetup(
     image.id = static_cast<ImageId>(idx + 1);
     image.camera_id = camera_ids[idx];
     image.name = RelativeImageName(image_paths[idx], image_root);
-    image.file_path = image_paths[idx].string();
+    image.file_path = image_paths[idx].u8string();
     if (metadata[idx].gps.has_value() && setup.gps_origin.has_value()) {
       image.prior_position =
           GeodeticToLocalEnu(*metadata[idx].gps, *setup.gps_origin);

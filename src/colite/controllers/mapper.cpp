@@ -120,13 +120,13 @@ std::string MapperConfigHash(const MapperControllerOptions& options) {
     entries.emplace_back("global_filter_outliers", g.positioning.filter_outliers ? "1" : "0");
   }
   if (!options.input_model_path.empty()) {
-    entries.emplace_back("input_model", options.input_model_path.lexically_normal().generic_string());
+    entries.emplace_back("input_model", options.input_model_path.lexically_normal().generic_u8string());
     entries.emplace_back("input_format", ColmapModelFormatToString(options.input_model_format));
     entries.emplace_back("input_model_fingerprint",
                          ColmapModelFingerprint(options.input_model_path, options.input_model_format));
   }
   if (!options.image_path.empty()) {
-    entries.emplace_back("image_path", options.image_path.lexically_normal().generic_string());
+    entries.emplace_back("image_path", options.image_path.lexically_normal().generic_u8string());
   }
   for (const auto& name : options.ba_refine_camera_param_names) entries.emplace_back("ba_param_" + name, "1");
   return StableConfigHash(entries);
@@ -270,10 +270,10 @@ MapperControllerSummary MapperController::Run() const {
       !std::filesystem::is_directory(options_.image_path)) {
     throw std::invalid_argument("--image_path must be an existing image directory");
   }
-  LOG(INFO) << "Mapper: workspace=" << options_.workspace_path.string()
+  LOG(INFO) << "Mapper: workspace=" << options_.workspace_path.u8string()
             << " multiple_models=" << (options_.multiple_models ? 1 : 0)
             << " merge_models=" << (options_.merge_models ? 1 : 0)
-            << " input_model=" << options_.input_model_path.string();
+            << " input_model=" << options_.input_model_path.u8string();
   const std::string config_hash = MapperConfigHash(options_);
   const auto cached_summary =
       ReadCachedMapperSummary(options_.workspace_path, config_hash);
@@ -316,7 +316,7 @@ MapperControllerSummary MapperController::Run() const {
   if (!options_.image_path.empty()) {
     for (const auto& [id, image] : reconstruction.Images()) {
       reconstruction.GetImage(id).file_path =
-          (options_.image_path / image.name).string();
+          (options_.image_path / std::filesystem::u8path(image.name)).u8string();
     }
   }
   stage_times.Record("reconstruction_read");

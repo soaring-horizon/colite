@@ -307,7 +307,8 @@ std::vector<ModelImage> ReadModelImages(const std::filesystem::path& model_path,
   }
   for (const ModelImage& image : images) {
     if (load_pixels) {
-      textures->push_back(mvs::ReadMeshTextureView(image.view, image_path / image.name));
+      textures->push_back(mvs::ReadMeshTextureView(
+          image.view, image_path / std::filesystem::u8path(image.name)));
     }
   }
   return images;

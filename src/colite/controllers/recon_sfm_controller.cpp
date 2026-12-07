@@ -194,7 +194,8 @@ void ExtractPointColors(Reconstruction* reconstruction) {
             continue;
           }
           const cv::Mat pixels =
-              ReadImageWithExifOrientation(image.file_path, cv::IMREAD_COLOR);
+              ReadImageWithExifOrientation(std::filesystem::u8path(image.file_path),
+                                           cv::IMREAD_COLOR);
           if (pixels.empty()) {
             continue;
           }
@@ -1040,7 +1041,7 @@ std::string ReconFeatureConfigHash(
       {"feature_backend", std::to_string(static_cast<int>(options.feature_backend))},
       {"execution", SfmFeatureExecutionKey(options.feature_execution)},
       {"max_num_features", std::to_string(options.max_num_features)},
-      {"aliked_model_path", options.aliked_model_path.generic_string()},
+      {"aliked_model_path", options.aliked_model_path.generic_u8string()},
       {"aliked_min_score", ConfigDouble(options.aliked_min_score)},
       {"aliked_max_image_size", std::to_string(options.aliked_max_image_size)},
       {"learned_execution_provider",
@@ -1066,7 +1067,7 @@ std::string ReconFeatureConfigHash(
   for (std::size_t idx = 0; idx < image_paths.size(); ++idx) {
     const std::filesystem::path& path = image_paths[idx];
     const std::string prefix = "image_" + std::to_string(idx) + "_";
-    entries.emplace_back(prefix + "path", path.generic_string());
+    entries.emplace_back(prefix + "path", path.generic_u8string());
     entries.emplace_back(prefix + "size",
                          std::to_string(std::filesystem::file_size(path)));
     entries.emplace_back(
@@ -1093,7 +1094,7 @@ std::string ReconMatchingConfigHash(
        {"learned_execution_provider",
         std::to_string(static_cast<int>(options.learned_execution_provider))},
        {"learned_gpu_index", std::to_string(options.learned_gpu_index)},
-       {"learned_model_path", options.learned_matcher_model_path.generic_string()},
+       {"learned_model_path", options.learned_matcher_model_path.generic_u8string()},
        {"min_cosine_similarity", ConfigDouble(options.min_cosine_similarity)},
        {"lightglue_min_score", ConfigDouble(options.lightglue_min_score)},
        {"nearby_window", std::to_string(options.nearby_match_window)},
@@ -1136,7 +1137,7 @@ std::string ReconSparseConfigHash(
         std::to_string(options.hierarchical_max_cluster_size)},
        {"hierarchical_overlap",
         std::to_string(options.hierarchical_overlap)},
-       {"input_model", options.input_model_path.generic_string()},
+       {"input_model", options.input_model_path.generic_u8string()},
        {"input_format", ColmapModelFormatToString(options.input_model_format)},
        {"output_format", ColmapModelFormatToString(options.output_model_format)},
        {"multiple_models", options.multiple_models ? "1" : "0"},
@@ -1261,8 +1262,8 @@ int ReconSfmController::Run(std::ostream& out) const {
         "Global and hierarchical mapping do not support continuing an input model");
   }
   LOG(INFO) << "SfM pipeline: images=" << image_paths.size()
-            << " image_path=" << image_dir.string()
-            << " output_path=" << output_dir.string()
+            << " image_path=" << image_dir.u8string()
+            << " output_path=" << output_dir.u8string()
             << " feature_backend="
             << (options.feature_extractor_type == FeatureExtractorType::kSift
                     ? std::string(SiftBackendName(
@@ -1859,7 +1860,7 @@ int ReconSfmController::Run(std::ostream& out) const {
       << ComputeReconstructionQualityStats(primary)
              .mean_reprojection_error
       << "\n"
-      << "Output: " << output_dir.string() << "\n";
+      << "Output: " << output_dir.u8string() << "\n";
   LOG(INFO) << "SfM complete: success=" << (summary.success ? 1 : 0)
             << " registered_images=" << summary.num_registered_images
             << " points3d=" << summary.num_points3d

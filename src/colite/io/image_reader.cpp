@@ -1,14 +1,65 @@
 #include "colite/io/image_reader.h"
 
-#include <stdexcept>
+#include <algorithm>
 #include <fstream>
+#include <limits>
+#include <stdexcept>
 #include <utility>
+#include <vector>
 
 #include <opencv2/imgproc.hpp>
 
 #include "colite/io/camera_prior.h"
 
 namespace colite {
+namespace {
+
+#ifdef _WIN32
+bool NeedsNativeImagePath(const std::filesystem::path& path) {
+  const auto& native_path = path.native();
+  return std::any_of(native_path.begin(), native_path.end(),
+                     [](wchar_t ch) { return ch > 127; });
+}
+#endif
+
+}  // namespace
+
+cv::Mat ReadImageFile(const std::filesystem::path& path, int flags) {
+#ifdef _WIN32
+  if (NeedsNativeImagePath(path)) {
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    const std::streamoff length = file.tellg();
+    if (length <= 0 || length > std::numeric_limits<int>::max()) {
+      return {};
+    }
+    std::vector<unsigned char> bytes(static_cast<std::size_t>(length));
+    file.seekg(0);
+    if (!file.read(reinterpret_cast<char*>(bytes.data()),
+                   static_cast<std::streamsize>(bytes.size()))) {
+      return {};
+    }
+    return cv::imdecode(bytes, flags);
+  }
+#endif
+  return cv::imread(path.string(), flags);
+}
+
+bool WriteImageFile(const std::filesystem::path& path, const cv::Mat& image) {
+#ifdef _WIN32
+  if (NeedsNativeImagePath(path)) {
+    std::vector<unsigned char> bytes;
+    if (!cv::imencode(path.extension().u8string(), image, bytes)) {
+      return false;
+    }
+    std::ofstream file(path, std::ios::binary);
+    file.write(reinterpret_cast<const char*>(bytes.data()),
+               static_cast<std::streamsize>(bytes.size()));
+    file.close();
+    return static_cast<bool>(file);
+  }
+#endif
+  return cv::imwrite(path.string(), image);
+}
 
 cv::Size ReadImageSizeWithExifOrientation(
     const std::filesystem::path& image_path) {
@@ -39,8 +90,8 @@ cv::Size ReadImageSizeWithExifOrientation(
     }
   }
   if (size.empty()) {
-    size = cv::imread(image_path.string(),
-                     cv::IMREAD_GRAYSCALE | cv::IMREAD_IGNORE_ORIENTATION).size();
+    size = ReadImageFile(
+        image_path, cv::IMREAD_GRAYSCALE | cv::IMREAD_IGNORE_ORIENTATION).size();
   }
   const int orientation = ReadExifOrientation(image_path);
   if (orientation >= 5 && orientation <= 8) std::swap(size.width, size.height);
@@ -73,7 +124,7 @@ cv::Mat ReadImageWithExifOrientation(
   const int read_flags = flags == cv::IMREAD_UNCHANGED
                              ? cv::IMREAD_UNCHANGED
                              : flags | cv::IMREAD_IGNORE_ORIENTATION;
-  const cv::Mat encoded = cv::imread(image_path.string(), read_flags);
+  const cv::Mat encoded = ReadImageFile(image_path, read_flags);
   if (encoded.empty()) return {};
   const int orientation = ReadExifOrientation(image_path);
   return orientation == 1 ? encoded : ApplyExifOrientation(encoded, orientation);

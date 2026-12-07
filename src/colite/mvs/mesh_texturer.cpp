@@ -24,6 +24,7 @@
 
 #include "colite/core/geometry.h"
 #include "colite/core/parallel.h"
+#include "colite/io/image_reader.h"
 
 namespace colite::mvs {
 namespace {
@@ -1035,9 +1036,9 @@ MeshTextureView ReadMeshTextureView(const PatchMatchView& geometry,
       geometry.camera.height > static_cast<unsigned>(std::numeric_limits<int>::max())) {
     throw std::invalid_argument("Invalid texture camera dimensions");
   }
-  cv::Mat image = cv::imread(image_path.string(), cv::IMREAD_COLOR);
+  cv::Mat image = ReadImageFile(image_path, cv::IMREAD_COLOR);
   if (image.empty()) {
-    throw std::runtime_error("Failed to read texture image: " + image_path.string());
+    throw std::runtime_error("Failed to read texture image: " + image_path.u8string());
   }
   const cv::Size size(static_cast<int>(geometry.camera.width),
                        static_cast<int>(geometry.camera.height));

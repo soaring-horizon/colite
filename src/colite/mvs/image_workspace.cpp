@@ -7,6 +7,8 @@
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 
+#include "colite/io/image_reader.h"
+
 namespace colite::mvs {
 
 std::size_t MvsImage::Width() const {
@@ -83,15 +85,15 @@ MvsImage MvsImageWorkspace::LoadImage(ImageId image_id) const {
   cv::Mat gray_u8;
   cv::Mat color_bgr;
   if (options_.load_gray) {
-    gray_u8 = cv::imread(image_path.string(), cv::IMREAD_GRAYSCALE);
+    gray_u8 = ReadImageFile(image_path, cv::IMREAD_GRAYSCALE);
   }
   if (options_.load_color) {
-    color_bgr = cv::imread(image_path.string(), cv::IMREAD_COLOR);
+    color_bgr = ReadImageFile(image_path, cv::IMREAD_COLOR);
   }
   if ((options_.load_gray && gray_u8.empty()) ||
       (options_.load_color && color_bgr.empty())) {
     throw std::runtime_error("Failed to read MVS image: " +
-                             image_path.string());
+                             image_path.u8string());
   }
 
   double scale = std::ldexp(
@@ -142,12 +144,12 @@ MvsImage MvsImageWorkspace::LoadImage(ImageId image_id) const {
 std::filesystem::path MvsImageWorkspace::ResolveImagePath(
     const Image& image) const {
   if (!image.file_path.empty()) {
-    return image.file_path;
+    return std::filesystem::u8path(image.file_path);
   }
   if (options_.image_path.empty()) {
     throw std::invalid_argument("MVS image_path is empty.");
   }
-  return options_.image_path / image.name;
+  return options_.image_path / std::filesystem::u8path(image.name);
 }
 
 void MvsImageWorkspace::Touch(ImageId image_id) {

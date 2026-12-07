@@ -9,6 +9,22 @@ project(
 )
 
 include(GNUInstallDirs)
+if(WIN32)
+  if(NOT MSVC)
+    enable_language(RC)
+    set(COLITE_WINDOWS_MANIFEST_RC "${PROJECT_BINARY_DIR}/colite_windows_manifest.rc")
+    configure_file(cmake/windows_manifest.rc.in "${COLITE_WINDOWS_MANIFEST_RC}" @ONLY)
+  endif()
+endif()
+
+function(colite_embed_windows_manifest target)
+  if(MSVC)
+    target_sources(${target} PRIVATE "${PROJECT_SOURCE_DIR}/cmake/windows.manifest")
+  elseif(WIN32)
+    target_sources(${target} PRIVATE "${COLITE_WINDOWS_MANIFEST_RC}")
+  endif()
+endfunction()
+
 if(MSVC)
   add_compile_definitions(_USE_MATH_DEFINES)
   add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:/utf-8>)

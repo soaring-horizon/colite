@@ -48,7 +48,7 @@ std::vector<std::pair<std::string, std::string>> FeatureCacheEntries(
   entries.emplace_back("algorithm_version", "colmap_sift_oriented_levels_v7_shared_controls");
   entries.emplace_back("image_masks", FeatureMasks(options.image_path, image_paths, options.execution.masks).Fingerprint());
   entries.emplace_back("camera_prior_version", "camera_models_auto_exif_v4");
-  entries.emplace_back("image_path", options.image_path.lexically_normal().string());
+  entries.emplace_back("image_path", options.image_path.lexically_normal().u8string());
   entries.emplace_back("focal_length", ToConfigValue(options.focal_length));
   entries.emplace_back(
       "camera_mode",
@@ -70,7 +70,7 @@ std::vector<std::pair<std::string, std::string>> FeatureCacheEntries(
                        SiftBackendName(ResolveSiftBackend(options.backend)));
   entries.emplace_back("aliked_min_score", ToConfigValue(options.aliked_min_score));
   entries.emplace_back("aliked_model_path",
-                       options.aliked_model_path.lexically_normal().string());
+                       options.aliked_model_path.lexically_normal().u8string());
   if (!options.aliked_model_path.empty() &&
       std::filesystem::exists(options.aliked_model_path)) {
     entries.emplace_back("aliked_model_size",
@@ -84,7 +84,7 @@ std::vector<std::pair<std::string, std::string>> FeatureCacheEntries(
   for (std::size_t i = 0; i < image_paths.size(); ++i) {
     const std::filesystem::path& image_path = image_paths[i];
     entries.emplace_back("image_" + std::to_string(i) + "_path",
-                         image_path.lexically_normal().string());
+                         image_path.lexically_normal().u8string());
     entries.emplace_back("image_" + std::to_string(i) + "_size",
                          std::to_string(std::filesystem::file_size(image_path)));
     entries.emplace_back(
@@ -178,7 +178,7 @@ FeatureExtractorControllerSummary FeatureExtractorController::Run() const {
                     : "onnx")
             << " max_features=" << options_.max_num_features
             << " requested_threads=" << options_.num_threads
-            << " workspace=" << options_.workspace_path.string();
+            << " workspace=" << options_.workspace_path.u8string();
   const std::string config_hash =
       StableConfigHash(FeatureCacheEntries(options_, image_paths));
   if (const auto cached_summary =
@@ -270,7 +270,7 @@ FeatureExtractorControllerSummary FeatureExtractorController::Run() const {
         VLOG(1) << "Extracted image " << (*job_idx + 1) << "/"
                 << image_paths.size() << ": " << features.keypoints.size()
                 << " features from "
-                << image_paths[*job_idx].filename().string();
+                << image_paths[*job_idx].filename().u8string();
         WriteWorkspaceFeatureSet(options_.workspace_path,
                                  static_cast<ImageId>(*job_idx + 1),
                                  features);

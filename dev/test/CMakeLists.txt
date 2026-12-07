@@ -112,12 +112,11 @@ else()
 endif()
 
 add_executable(colite_core_tests ${COLITE_CORE_TEST_SOURCES})
-if(MSVC)
-  target_sources(colite_core_tests PRIVATE "${PROJECT_SOURCE_DIR}/cmake/windows.manifest")
-endif()
+colite_embed_windows_manifest(colite_core_tests)
 
 if(COLITE_ENABLE_CUDA_SIFT)
   add_executable(colite_sift_resource_probe benchmarks/sift_resource_probe.cpp)
+  colite_embed_windows_manifest(colite_sift_resource_probe)
   target_link_libraries(colite_sift_resource_probe PRIVATE colite_command_exe)
 endif()
 

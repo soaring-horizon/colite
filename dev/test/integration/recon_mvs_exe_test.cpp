@@ -1344,13 +1344,17 @@ TEST(ReconMvsExeTest, WritesUndistortedWorkspaceWhenRequested) {
       "colite_recon_mvs_undistorter_test";
   const std::filesystem::path model_path = root / "model";
   const std::filesystem::path image_path = root / "images";
-  const std::filesystem::path output_path = root / "mvs";
+  const auto output_path = root / std::filesystem::u8path(u8"稠密输出");
+  const std::string first_image_name = u8"原图/图像一.jpg";
+  const auto first_image = std::filesystem::u8path(first_image_name);
   std::filesystem::remove_all(root);
   WriteSmallColmapTextModel(model_path);
   WriteSmallImages(image_path);
+  std::filesystem::create_directories((image_path / first_image).parent_path());
+  std::filesystem::rename(image_path / "image1.jpg", image_path / first_image);
   {
     std::ofstream images(model_path / "images.txt");
-    images << "1 1 0 0 0 0 0 0 1 image1.jpg\n"
+    images << "1 1 0 0 0 0 0 0 1 " << first_image_name << "\n"
               "51 40 1 52.5 40 2 25 20 -1\n"
               "2 1 0 0 0 0 0 0 1 image2.jpg\n"
               "50 40 1 52.5 40 2\n";
@@ -1360,15 +1364,14 @@ TEST(ReconMvsExeTest, WritesUndistortedWorkspaceWhenRequested) {
   std::ostringstream err;
   const int exit_code = RunFixtureReconMvs(
       {"recon_mvs", "--input_path", model_path.string(), "--image_path",
-       image_path.string(), "--output_path", output_path.string(),
+       image_path.string(), "--output_path", output_path.u8string(),
        "--Colite.resolution_level", "0",
        "--Colite.image_undistorter", "1", "--max_image_size", "64",
        "--Colite.initialize_patch_match", "1"},
       out, err);
 
   EXPECT_EQ(exit_code, 0) << err.str();
-  EXPECT_TRUE(std::filesystem::exists(output_path / "images" /
-                                      "image1.jpg"));
+  EXPECT_TRUE(std::filesystem::exists(output_path / "images" / first_image));
   EXPECT_TRUE(std::filesystem::exists(output_path / "images" /
                                       "image2.jpg"));
   EXPECT_TRUE(std::filesystem::exists(output_path / "sparse" /
@@ -1383,14 +1386,15 @@ TEST(ReconMvsExeTest, WritesUndistortedWorkspaceWhenRequested) {
             std::string::npos);
   EXPECT_NE(out.str().find("Undistorted images: 2"), std::string::npos);
   EXPECT_EQ(ReadTextFile(output_path / "stereo/patch-match.cfg"),
-            "image1.jpg\n__auto__, 20\nimage2.jpg\n__auto__, 20\n");
-  EXPECT_EQ(ReadTextFile(output_path / "stereo/fusion.cfg"), "image1.jpg\nimage2.jpg\n");
+            first_image_name + "\n__auto__, 20\nimage2.jpg\n__auto__, 20\n");
+  EXPECT_EQ(ReadTextFile(output_path / "stereo/fusion.cfg"), first_image_name + "\nimage2.jpg\n");
   EXPECT_NE(out.str().find("Initialized PatchMatch images: 2"),
             std::string::npos);
   EXPECT_TRUE(std::filesystem::exists(output_path / "stereo" / "depth_maps" /
-                                      "image1.jpg.init.bin"));
+                                      std::filesystem::u8path(first_image_name + ".init.bin")));
   const auto saved = ReadColmapReconstruction(
       output_path / "sparse", ColmapModelFormat::kBinary);
+  EXPECT_EQ(saved.GetImage(1).name, first_image_name);
   const auto& observations = saved.GetImage(1).points2d;
   ASSERT_EQ(observations.size(), 3);
   EXPECT_EQ(observations[0].point3d_id, 1);

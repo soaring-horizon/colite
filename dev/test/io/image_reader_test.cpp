@@ -72,9 +72,13 @@ TEST(ImageReaderTest, HeaderDimensionsMatchDecodedExifOrientations) {
     EXPECT_EQ(ReadImageSizeWithExifOrientation(path), expected_size);
     EXPECT_EQ(ReadImageWithExifOrientation(path).size(), expected_size);
   }
-  const auto png = root / "fallback.png";
-  ASSERT_TRUE(cv::imwrite(png.string(), LabeledImage()));
+  const auto png = root / std::filesystem::u8path(u8"灰度-回退.png");
+  const auto original = LabeledImage();
+  ASSERT_TRUE(WriteImageFile(png, original));
   EXPECT_EQ(ReadImageSizeWithExifOrientation(png), cv::Size(3, 2));
+  const cv::Mat decoded = ReadImageWithExifOrientation(png, cv::IMREAD_GRAYSCALE);
+  ASSERT_EQ(decoded.size(), original.size());
+  EXPECT_EQ(cv::norm(decoded, original, cv::NORM_INF), 0.0);
   std::filesystem::remove_all(root);
 }
 
