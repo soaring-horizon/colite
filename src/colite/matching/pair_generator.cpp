@@ -129,7 +129,8 @@ std::vector<ImagePair> GenerateTransitivePairs(
     adjacency[image.id];
   }
   for (const auto& [pair, geometry] : graph.verified_geometries) {
-    if (geometry.inlier_matches.empty()) {
+    if (!geometry.HasUsableCorrespondences() ||
+        adjacency.count(pair.image_id1) == 0 || adjacency.count(pair.image_id2) == 0) {
       continue;
     }
     adjacency[pair.image_id1].insert(pair.image_id2);

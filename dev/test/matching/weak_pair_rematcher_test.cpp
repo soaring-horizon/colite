@@ -169,6 +169,43 @@ MatchGraph MakeGuidedRecoveryGraph(const FeatureSet& first, const FeatureSet& se
   return graph;
 }
 
+TEST(WeakPairRematcherTest, AppliesStationaryAndWatermarkChecksAfterGuidance) {
+  const Camera camera = MakeCamera();
+  FeatureSet first;
+  FeatureSet second;
+  std::vector<FeatureMatch> guided;
+  for (Point2DIdx idx = 0; idx < 5; ++idx) {
+    const float y = 100.0F + 40.0F * static_cast<float>(idx);
+    first.keypoints.push_back({100.0F, y, 1, 0});
+    second.keypoints.push_back({idx == 4 ? 100.0F : 110.0F, y, 1, 0});
+    guided.push_back({idx, idx});
+  }
+  TwoViewGeometry geometry;
+  geometry.type = TwoViewGeometry::Type::kPlanarHomography;
+  geometry.H = Eigen::Matrix3d::Identity();
+  geometry.inlier_matches = {{0, 0}, {1, 1}};
+  TwoViewGeometryOptions options;
+  options.filter_stationary_matches = true;
+  options.detect_watermark = false;
+  EXPECT_FALSE(TryUpdateGuidedMatches(
+      camera, first, camera, second, options, 2, 1, guided, &geometry));
+  EXPECT_EQ(geometry.inlier_matches.size(), 2U);
+  EXPECT_TRUE(TryUpdateGuidedMatches(
+      camera, first, camera, second, options, 4, 1, guided, &geometry));
+  ASSERT_EQ(geometry.inlier_matches.size(), 4U);
+  EXPECT_EQ(geometry.inlier_matches.back().idx1, 3U);
+
+  for (std::size_t idx = 0; idx < first.keypoints.size(); ++idx) {
+    first.keypoints[idx].x = 30.0F;
+    second.keypoints[idx].x = 40.0F;
+  }
+  options.detect_watermark = true;
+  options.random_seed = 0;
+  EXPECT_FALSE(TryUpdateGuidedMatches(
+      camera, first, camera, second, options, 4, 1, guided, &geometry));
+  EXPECT_EQ(geometry.inlier_matches.size(), 4U);
+}
+
 TEST(WeakPairRematcherTest, CalibratedGuidanceUsesEssentialInsteadOfFundamental) {
   for (const bool include_wrong_f : {false, true}) {
     SCOPED_TRACE(include_wrong_f);

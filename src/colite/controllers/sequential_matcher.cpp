@@ -105,7 +105,9 @@ std::vector<std::pair<std::string, std::string>> RawMatchCacheEntries(
     const std::string& feature_hash) {
   std::vector<std::pair<std::string, std::string>> entries{
           {"stage", "matches"},
-          {"algorithm_version", "typed_matcher_v2_transitive"},
+          {"algorithm_version", options.matching_strategy == MatchingStrategy::kTransitive
+                                    ? "typed_matcher_v3_usable_transitive_edges"
+                                    : "typed_matcher_v2_transitive"},
           {"feature_hash", feature_hash},
           {"num_images", std::to_string(images.size())},
           {"matching_strategy", MatchingStrategyName(options.matching_strategy)},
@@ -172,7 +174,7 @@ std::vector<std::pair<std::string, std::string>> GeometryCacheEntries(
            std::to_string(options.guided_min_inlier_gain)},
           {"keep_degenerate", "1"},
           {"algorithm_version",
-           "two_view_colmap4_v11_guided_window"},
+           "two_view_colmap4_v12_guided_postprocessing"},
           {"min_num_iterations", std::to_string(options.two_view_geometry.min_num_iterations)},
           {"max_num_iterations", std::to_string(options.two_view_geometry.max_num_iterations)},
           {"confidence", SfmNumberKey(options.two_view_geometry.confidence)}};

@@ -60,7 +60,7 @@ TEST(SiftMatchingPipelineTest, PreservesSerialRawGeometryAndGuidedResults) {
     options.guided.verification.random_seed = 0;
     options.geometry.keep_degenerate = true;
     options.guided_matching = guided;
-    options.guided.nearby_image_window = 0;
+    options.guided.nearby_image_window = 1;
     options.guided.relaxed_matching = options.matching;
     options.guided.min_inlier_gain = 0;
     MatchGraph serial = fixture.graph, pipelined = fixture.graph;
@@ -74,13 +74,17 @@ TEST(SiftMatchingPipelineTest, PreservesSerialRawGeometryAndGuidedResults) {
     }
     VerifyMatchGraphGeometries(fixture.cameras, &serial, options.geometry);
     WeakPairRematchingSummary serial_guided;
-    if (guided) serial_guided = RematchWeakImagePairs(fixture.cameras, options.guided, &serial, &fixture.prepared);
+    if (guided) {
+      serial_guided = RematchWeakImagePairs(
+          fixture.cameras, options.guided, &serial, &fixture.prepared, fixture.ids);
+    }
     std::vector<std::vector<FeatureMatch>> raw;
     auto summary = RunSiftMatchingPipeline(fixture.ids, fixture.pairs, fixture.cameras,
         fixture.prepared, options, &pipelined, &raw);
     ASSERT_EQ(raw.size(), expected_raw.size());
     for (std::size_t i = 0; i < raw.size(); ++i) ExpectMatches(raw[i], expected_raw[i]);
     EXPECT_EQ(summary.num_initial_matches, 120U);
+    EXPECT_EQ(summary.guided.num_checked_pairs, guided ? 2U : 0U);
     EXPECT_EQ(summary.guided.num_rematched_pairs, serial_guided.num_rematched_pairs);
     EXPECT_EQ(summary.guided.num_improved_pairs, serial_guided.num_improved_pairs);
     ASSERT_EQ(pipelined.matches.size(), serial.matches.size());

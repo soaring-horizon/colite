@@ -1115,7 +1115,7 @@ std::string ReconFrontendConfigHash(
     const std::string& matching_hash) {
   return StableConfigHash({
       {"stage", "geometry"},
-      {"algorithm_version", "recon_sfm_geometry_v12_guided_window"},
+      {"algorithm_version", "recon_sfm_geometry_v13_guided_postprocessing"},
       {"matching_hash", matching_hash},
       {"guided_matching", options.guided_matching ? "1" : "0"},
       {"guided_ratio", ConfigDouble(options.guided_match_ratio)},
@@ -1538,7 +1538,8 @@ int ReconSfmController::Run(std::ostream& out) const {
         std::chrono::steady_clock::now() - geometry_start).count();
     if (options.guided_matching && options.matcher_type == FeatureMatcherType::kSiftBruteForce) {
       const auto rematching_start = std::chrono::steady_clock::now();
-      weak_pair_summary = RematchWeakImagePairs(cameras_by_image, weak_pair_options, &graph);
+      weak_pair_summary =
+          RematchWeakImagePairs(cameras_by_image, weak_pair_options, &graph, nullptr, image_ids);
       run_stats.weak_pair_rematching_seconds = std::chrono::duration<double>(
           std::chrono::steady_clock::now() - rematching_start).count();
       // Cold/warm diagnostics expose canonical raw; geometry keeps guided

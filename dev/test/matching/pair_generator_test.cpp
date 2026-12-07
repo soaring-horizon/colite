@@ -134,6 +134,8 @@ TEST(MatchingPairGeneratorTest, TransitiveOnlyProposesNewVerifiedPathPairs) {
   SetVerifiedGeometry(&graph, 1, 2, geometry);
   SetVerifiedGeometry(&graph, 2, 3, geometry);
   SetVerifiedGeometry(&graph, 3, 4, geometry);
+  geometry.type = TwoViewGeometry::Type::kWatermark;
+  SetVerifiedGeometry(&graph, 4, 5, geometry);
   SetMatches(&graph, 2, 4, {{0, 0}});
 
   MatchingPairGeneratorOptions options;
