@@ -1353,10 +1353,12 @@ TEST(ReconMvsExeTest, WritesUndistortedWorkspaceWhenRequested) {
   std::filesystem::create_directories((image_path / first_image).parent_path());
   std::filesystem::rename(image_path / "image1.jpg", image_path / first_image);
   {
+    std::ofstream(model_path / "cameras.txt", std::ios::app)
+        << "2 PINHOLE 100 80 50 50 50 40\n";
     std::ofstream images(model_path / "images.txt");
     images << "1 1 0 0 0 0 0 0 1 " << first_image_name << "\n"
               "51 40 1 52.5 40 2 25 20 -1\n"
-              "2 1 0 0 0 0 0 0 1 image2.jpg\n"
+              "2 1 0 0 0 0 0 0 2 image2.jpg\n"
               "50 40 1 52.5 40 2\n";
   }
 
@@ -1395,6 +1397,9 @@ TEST(ReconMvsExeTest, WritesUndistortedWorkspaceWhenRequested) {
   const auto saved = ReadColmapReconstruction(
       output_path / "sparse", ColmapModelFormat::kBinary);
   EXPECT_EQ(saved.GetImage(1).name, first_image_name);
+  EXPECT_EQ(saved.GetImage(1).camera_id, 1U);
+  EXPECT_EQ(saved.GetImage(2).camera_id, 2U);
+  EXPECT_EQ(saved.GetCamera(1).params, saved.GetCamera(2).params);
   const auto& observations = saved.GetImage(1).points2d;
   ASSERT_EQ(observations.size(), 3);
   EXPECT_EQ(observations[0].point3d_id, 1);

@@ -30,6 +30,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -259,10 +260,29 @@ std::size_t UndistortWorkspaceImages(
   const auto elapsed = [](ControllerClock::time_point start) {
     return std::chrono::duration<double>(ControllerClock::now() - start).count();
   };
-  std::size_t max_workers = 0;
+  using CameraGeometry = std::tuple<CameraModelId, std::uint32_t, std::uint32_t,
+                                    std::vector<double>>;
+  struct UndistortionGroup {
+    std::vector<CameraId> camera_ids;
+    std::vector<std::size_t> indices;
+  };
+  std::map<CameraGeometry, UndistortionGroup> groups;
   for (const auto& [camera_id, indices] : camera_jobs) {
-    const Camera& source_camera = original_cameras.at(camera_id);
+    const Camera& camera = original_cameras.at(camera_id);
+    auto& group = groups[{camera.model_id, camera.width, camera.height, camera.params}];
+    group.camera_ids.push_back(camera_id);
+    group.indices.insert(group.indices.end(), indices.begin(), indices.end());
+  }
+
+  std::size_t max_workers = 0;
+  double camera_setup_seconds = 0.0;
+  for (const auto& entry : groups) {
+    const auto& group = entry.second;
+    const auto& indices = group.indices;
+    const Camera& source_camera = original_cameras.at(group.camera_ids.front());
+    const auto camera_setup_start = ControllerClock::now();
     const mvs::ImageUndistorter undistorter(source_camera, options);
+    camera_setup_seconds += elapsed(camera_setup_start);
     const Camera& target_camera = undistorter.OutputCamera();
     const cv::Size expected_size(static_cast<int>(source_camera.width),
                                  static_cast<int>(source_camera.height));
@@ -314,7 +334,12 @@ std::size_t UndistortWorkspaceImages(
         }
       }, static_cast<double>(workers));
     }
-    reconstruction->GetCamera(camera_id) = target_camera;
+    for (const CameraId camera_id : group.camera_ids) {
+      Camera camera = target_camera;
+      camera.id = camera_id;
+      camera.has_prior_focal_length = original_cameras.at(camera_id).has_prior_focal_length;
+      reconstruction->GetCamera(camera_id) = std::move(camera);
+    }
   }
 
   const double image_wall_seconds = elapsed(image_stage_start);
@@ -355,6 +380,9 @@ std::size_t UndistortWorkspaceImages(
   }
   if (!patch_match || !fusion) throw std::runtime_error("Failed to write stereo workspace configuration");
   LOG(INFO) << "Undistortion: max_image_workers=" << max_workers
+            << " cameras=" << camera_jobs.size()
+            << " unique_camera_geometries=" << groups.size()
+            << " camera_setup_seconds=" << camera_setup_seconds
             << " image_wall_seconds=" << image_wall_seconds
             << " decode_worker_seconds=" << worker_seconds[0]
             << " warp_worker_seconds=" << worker_seconds[1]
