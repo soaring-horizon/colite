@@ -70,14 +70,6 @@ std::optional<Eigen::Vector3d> TriangulateObservationsLinear(
     const std::vector<ObservationKey>& observations,
     const Reconstruction& reconstruction);
 
-bool PairContainsImage(const ImagePair& pair, ImageId image_id) {
-  return pair.image_id1 == image_id || pair.image_id2 == image_id;
-}
-
-ImageId OtherImageId(const ImagePair& pair, ImageId image_id) {
-  return pair.image_id1 == image_id ? pair.image_id2 : pair.image_id1;
-}
-
 bool IsUsableGeometry(const TwoViewGeometry& geometry) {
   return geometry.HasUsableCorrespondences();
 }
@@ -1265,7 +1257,8 @@ Point3DId MergePointTrack(
 
 IncrementalTriangulatorCache::IncrementalTriangulatorCache(
     const MatchGraph& graph)
-    : correspondence_adjacency(BuildCorrespondenceAdjacency(graph)) {}
+    : correspondence_adjacency(BuildCorrespondenceAdjacency(graph)),
+      verified_neighbors(graph) {}
 
 IncrementalTriangulatorSummary TriangulateRegisteredImage(
     const MatchGraph& graph,
@@ -1331,7 +1324,8 @@ IncrementalTriangulatorSummary TriangulateRegisteredImage(
        ++iteration) {
     const IncrementalTriangulatorSummary completion =
         CompleteTracksForRegisteredImage(graph, image_id, options,
-                                         reconstruction);
+                                         reconstruction,
+                                         cache == nullptr ? nullptr : &cache->verified_neighbors);
     if (!HasTrackUpdates(completion)) {
       break;
     }
@@ -1352,7 +1346,8 @@ IncrementalTriangulatorSummary CompleteTracksForRegisteredImage(
     const MatchGraph& graph,
     ImageId image_id,
     const IncrementalTriangulatorOptions& options,
-    Reconstruction* reconstruction) {
+    Reconstruction* reconstruction,
+    const VerifiedNeighborIndex* neighbors) {
   IncrementalTriangulatorSummary summary;
   summary.image_id = image_id;
   const auto start = std::chrono::steady_clock::now();
@@ -1376,13 +1371,17 @@ IncrementalTriangulatorSummary CompleteTracksForRegisteredImage(
   std::unordered_set<std::pair<Point3DId, Point3DId>, PointPairHash> failed_merges;
   auto failure_version = reconstruction->Point3DChangeVersion();
   constexpr std::size_t kMaxCachedFailures = 4096;
-  for (const auto& [pair, geometry] : graph.verified_geometries) {
-    if (!PairContainsImage(pair, image_id) || !IsUsableGeometry(geometry) ||
-        !PassesPairAngleLayer(geometry, options)) {
+  const auto local_edges = neighbors == nullptr
+      ? FindVerifiedNeighborsInPairOrder(graph, image_id) : std::vector<MatchGraphEdge>{};
+  const auto& edges = neighbors == nullptr ? local_edges : neighbors->ForImage(image_id);
+  for (const MatchGraphEdge& edge : edges) {
+    const auto& pair = edge.pair;
+    const auto& geometry = *edge.geometry;
+    if (!PassesPairAngleLayer(geometry, options)) {
       continue;
     }
 
-    const ImageId neighbor_id = OtherImageId(pair, image_id);
+    const ImageId neighbor_id = edge.OtherImageId(image_id);
     if (!reconstruction->IsImageRegistered(neighbor_id) ||
         !HasPoseAndCamera(*reconstruction, neighbor_id)) {
       continue;

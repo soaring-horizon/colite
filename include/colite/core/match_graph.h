@@ -48,6 +48,17 @@ struct MatchGraphEdge {
   ImageId OtherImageId(ImageId image_id) const;
 };
 
+// Borrows verified geometries from a graph that stays unchanged for the
+// lifetime of the index. Every image keeps the original pair iteration order.
+class VerifiedNeighborIndex {
+ public:
+  explicit VerifiedNeighborIndex(const MatchGraph& graph);
+  const std::vector<MatchGraphEdge>& ForImage(ImageId image_id) const;
+
+ private:
+  std::map<ImageId, std::vector<MatchGraphEdge>> neighbors_;
+};
+
 // 写入单张图像的特征缓存。
 void SetFeatures(MatchGraph* graph, ImageId image_id, const FeatureSet& features);
 
@@ -73,6 +84,9 @@ const TwoViewGeometry* FindVerifiedGeometry(const MatchGraph& graph,
                                             ImageId image_id2);
 
 TwoViewGeometry ReverseTwoViewGeometry(const TwoViewGeometry& geometry);
+
+std::vector<MatchGraphEdge> FindVerifiedNeighborsInPairOrder(
+    const MatchGraph& graph, ImageId image_id);
 
 // 查询某张图像所有已验证邻居，并按内点数从多到少排序。
 std::vector<MatchGraphEdge> FindVerifiedNeighbors(const MatchGraph& graph,

@@ -78,6 +78,7 @@ struct IncrementalTriangulatorCache {
   explicit IncrementalTriangulatorCache(const MatchGraph& graph);
 
   CorrespondenceAdjacency correspondence_adjacency;
+  VerifiedNeighborIndex verified_neighbors;
 };
 
 // 增量三角化参数。命名和默认值参考 COLMAP
@@ -139,7 +140,8 @@ IncrementalTriangulatorSummary CompleteTracksForRegisteredImage(
     const MatchGraph& graph,
     ImageId image_id,
     const IncrementalTriangulatorOptions& options,
-    Reconstruction* reconstruction);
+    Reconstruction* reconstruction,
+    const VerifiedNeighborIndex* neighbors = nullptr);
 
 // COLMAP-style global track refinement: recursively complete tracks through
 // the correspondence graph and then merge connected compatible 3D points.

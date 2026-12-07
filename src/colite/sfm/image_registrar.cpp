@@ -54,18 +54,6 @@ void SyncImagePoints2DFromFeatures(const FeatureSet& features, Image* image) {
   }
 }
 
-bool PairContainsImage(const ImagePair& pair, ImageId image_id) {
-  return pair.image_id1 == image_id || pair.image_id2 == image_id;
-}
-
-ImageId OtherImageId(const ImagePair& pair, ImageId image_id) {
-  return pair.image_id1 == image_id ? pair.image_id2 : pair.image_id1;
-}
-
-bool IsUsableGeometry(const TwoViewGeometry& geometry) {
-  return geometry.HasUsableCorrespondences();
-}
-
 void AddCorrespondenceIfValid(const FeatureMatch& match,
                               bool target_is_first,
                               Image& target_image,
@@ -104,7 +92,8 @@ void AddCorrespondenceIfValid(const FeatureMatch& match,
 std::vector<PnPCorrespondence> CollectPnPCorrespondences(
     const MatchGraph& graph,
     ImageId image_id,
-    Reconstruction* reconstruction) {
+    Reconstruction* reconstruction,
+    const VerifiedNeighborIndex* neighbors) {
   std::vector<PnPCorrespondence> correspondences;
   if (!reconstruction->ExistsImage(image_id) ||
       reconstruction->IsImageRegistered(image_id)) {
@@ -120,19 +109,18 @@ std::vector<PnPCorrespondence> CollectPnPCorrespondences(
   SyncImagePoints2DFromFeatures(*features, &target_image);
 
   std::map<Point2DIdx, PnPCorrespondence> unique_correspondences;
-  for (const auto& [pair, geometry] : graph.verified_geometries) {
-    if (!PairContainsImage(pair, image_id) || !IsUsableGeometry(geometry)) {
-      continue;
-    }
-
-    const ImageId neighbor_id = OtherImageId(pair, image_id);
+  const auto local_edges = neighbors == nullptr
+      ? FindVerifiedNeighborsInPairOrder(graph, image_id) : std::vector<MatchGraphEdge>{};
+  const auto& edges = neighbors == nullptr ? local_edges : neighbors->ForImage(image_id);
+  for (const MatchGraphEdge& edge : edges) {
+    const ImageId neighbor_id = edge.OtherImageId(image_id);
     if (!reconstruction->IsImageRegistered(neighbor_id)) {
       continue;
     }
 
     const Image& neighbor_image = reconstruction->GetImage(neighbor_id);
-    const bool target_is_first = pair.image_id1 == image_id;
-    for (const FeatureMatch& match : geometry.inlier_matches) {
+    const bool target_is_first = edge.pair.image_id1 == image_id;
+    for (const FeatureMatch& match : edge.geometry->inlier_matches) {
       AddCorrespondenceIfValid(match, target_is_first, target_image,
                                neighbor_image, *reconstruction,
                                &unique_correspondences);
@@ -481,7 +469,8 @@ ImageRegistrationSummary RegisterImageWithExistingPoints(
     const MatchGraph& graph,
     ImageId image_id,
     const ImageRegistrarOptions& options,
-    Reconstruction* reconstruction) {
+    Reconstruction* reconstruction,
+    const VerifiedNeighborIndex* neighbors) {
   ImageRegistrationSummary summary;
   summary.image_id = image_id;
 
@@ -501,7 +490,7 @@ ImageRegistrationSummary RegisterImageWithExistingPoints(
   }
 
   const std::vector<PnPCorrespondence> correspondences =
-      CollectPnPCorrespondences(graph, image_id, reconstruction);
+      CollectPnPCorrespondences(graph, image_id, reconstruction, neighbors);
   summary.num_correspondences = correspondences.size();
   if (correspondences.size() < options.min_num_correspondences) {
     summary.message = "Too few 2D-3D correspondences";

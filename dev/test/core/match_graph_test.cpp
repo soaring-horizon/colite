@@ -44,6 +44,28 @@ TEST(MatchGraphTest, FindsVerifiedNeighborsSortedByInlierCount) {
   EXPECT_EQ(neighbors[1].NumInliers(), 2U);
 }
 
+TEST(MatchGraphTest, IndexedNeighborsPreservePairOrderAndSkipRejectedGeometry) {
+  MatchGraph graph;
+  TwoViewGeometry usable;
+  usable.type = TwoViewGeometry::Type::kCalibratedEssential;
+  usable.inlier_matches = {{0, 0}};
+  SetVerifiedGeometry(&graph, 1, 3, usable);
+  usable.inlier_matches.push_back({1, 1});
+  SetVerifiedGeometry(&graph, 3, 5, usable);
+  SetVerifiedGeometry(&graph, 6, 7, usable);
+  usable.type = TwoViewGeometry::Type::kDegenerate;
+  SetVerifiedGeometry(&graph, 2, 3, usable);
+
+  const VerifiedNeighborIndex index(graph);
+  const auto& edges = index.ForImage(3);
+  ASSERT_EQ(edges.size(), 2U);
+  EXPECT_EQ(edges[0].OtherImageId(3), 1U);
+  EXPECT_EQ(edges[1].OtherImageId(3), 5U);
+  EXPECT_EQ(edges[0].geometry, FindVerifiedGeometry(graph, 1, 3));
+  EXPECT_EQ(edges[1].geometry, FindVerifiedGeometry(graph, 3, 5));
+  EXPECT_TRUE(index.ForImage(2).empty());
+}
+
 TEST(MatchGraphTest, ReversesGeometryAndPreservesAbsentFields) {
   MatchGraph graph;
   TwoViewGeometry geometry;

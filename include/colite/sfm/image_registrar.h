@@ -71,6 +71,7 @@ ImageRegistrationSummary RegisterImageWithExistingPoints(
     const MatchGraph& graph,
     ImageId image_id,
     const ImageRegistrarOptions& options,
-    Reconstruction* reconstruction);
+    Reconstruction* reconstruction,
+    const VerifiedNeighborIndex* neighbors = nullptr);
 
 }  // namespace colite

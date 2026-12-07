@@ -59,14 +59,6 @@ struct ImageCandidate {
   std::size_t num_registration_attempts = 0;
 };
 
-ImageId OtherImageId(const ImagePair& pair, ImageId image_id) {
-  return pair.image_id1 == image_id ? pair.image_id2 : pair.image_id1;
-}
-
-bool IsUsableGeometry(const TwoViewGeometry& geometry) {
-  return geometry.HasUsableCorrespondences();
-}
-
 bool HasValidFeatureIndex(const FeatureSet* features, Point2DIdx idx) {
   return features != nullptr && idx != kInvalidPoint2DIdx &&
          idx < features->keypoints.size();
@@ -81,26 +73,10 @@ double ComputeCandidateScore(const ImageCandidate& candidate) {
              0.01;
 }
 
-using CandidateNeighborIndex = std::map<ImageId, std::vector<MatchGraphEdge>>;
-
-CandidateNeighborIndex BuildCandidateNeighborIndex(const MatchGraph& graph) {
-  CandidateNeighborIndex neighbors;
-  // Preserve verified_geometries iteration order so candidate scoring and
-  // registration order remain identical to the full-graph scan.
-  for (const auto& [pair, geometry] : graph.verified_geometries) {
-    if (!IsUsableGeometry(geometry)) continue;
-    neighbors[pair.image_id1].push_back({pair, &geometry});
-    if (pair.image_id2 != pair.image_id1) {
-      neighbors[pair.image_id2].push_back({pair, &geometry});
-    }
-  }
-  return neighbors;
-}
-
 ImageCandidate AnalyzeImageCandidate(const MatchGraph& graph,
                                      ImageId image_id,
                                      const Reconstruction& reconstruction,
-                                     const CandidateNeighborIndex& neighbors) {
+                                     const VerifiedNeighborIndex& neighbors) {
   ImageCandidate candidate;
   candidate.image_id = image_id;
   if (!reconstruction.ExistsImage(image_id) ||
@@ -115,13 +91,11 @@ ImageCandidate AnalyzeImageCandidate(const MatchGraph& graph,
 
   std::vector<bool> visible_target_points(target_features->keypoints.size(), false);
   std::unordered_set<Point3DId> visible_point3d_ids;
-  const auto neighbors_it = neighbors.find(image_id);
-  if (neighbors_it == neighbors.end()) return candidate;
-  for (const auto& edge : neighbors_it->second) {
+  for (const auto& edge : neighbors.ForImage(image_id)) {
     const auto& pair = edge.pair;
     const auto& geometry = *edge.geometry;
 
-    const ImageId neighbor_id = OtherImageId(pair, image_id);
+    const ImageId neighbor_id = edge.OtherImageId(image_id);
     if (!reconstruction.ExistsImage(neighbor_id) ||
         !reconstruction.IsImageRegistered(neighbor_id)) {
       continue;
@@ -171,13 +145,10 @@ std::vector<ImageCandidate> CollectImageCandidates(
     const MatchGraph& graph,
     const IncrementalMapperOptions& options,
     const Reconstruction& reconstruction,
+    const VerifiedNeighborIndex& neighbors,
     const std::set<ImageId>* allowed_image_ids = nullptr,
     const std::map<ImageId, std::size_t>* registration_trials = nullptr,
-    std::size_t max_num_registration_trials_per_image = 0,
-    const CandidateNeighborIndex* neighbors = nullptr) {
-  const auto owned_neighbors = neighbors == nullptr
-      ? BuildCandidateNeighborIndex(graph) : CandidateNeighborIndex{};
-  if (neighbors == nullptr) neighbors = &owned_neighbors;
+    std::size_t max_num_registration_trials_per_image = 0) {
   std::vector<ImageCandidate> candidates;
   for (const auto& [image_id, image] : reconstruction.Images()) {
     (void)image;
@@ -186,7 +157,7 @@ std::vector<ImageCandidate> CollectImageCandidates(
       continue;
     }
     ImageCandidate candidate =
-        AnalyzeImageCandidate(graph, image_id, reconstruction, *neighbors);
+        AnalyzeImageCandidate(graph, image_id, reconstruction, neighbors);
     if (registration_trials != nullptr) {
       const auto trial_it = registration_trials->find(image_id);
       if (trial_it != registration_trials->end()) {
@@ -606,10 +577,12 @@ IncrementalMapperSummary RegisterNextImage(
       options.registration.max_reprojection_error_px;
 
   // 1. 通过已注册图像上的 2D-3D 关联估计新图像位姿。
+  const auto* neighbors = triangulator_cache == nullptr
+      ? nullptr : &triangulator_cache->verified_neighbors;
   auto stage_start = MappingClock::now();
   summary.registration =
       RegisterImageWithExistingPoints(graph, image_id, options.registration,
-                                      reconstruction);
+                                      reconstruction, neighbors);
   summary.registration_seconds = ElapsedSeconds(stage_start);
   if (!summary.registration.success) {
     if (!options.use_structureless_registration) {
@@ -667,7 +640,7 @@ IncrementalMapperSummary RegisterNextImage(
       options.run_local_bundle_adjustment ? reconstruction : nullptr);
   stage_start = MappingClock::now();
   summary.track_completion = CompleteTracksForRegisteredImage(
-      graph, image_id, options.triangulation, reconstruction);
+      graph, image_id, options.triangulation, reconstruction, neighbors);
   summary.track_completion_seconds = ElapsedSeconds(stage_start);
   stage_start = MappingClock::now();
   summary.triangulation = TriangulateRegisteredImage(
@@ -717,7 +690,7 @@ IncrementalMapperSummary RegisterNextImage(
       ++summary.num_local_refinements;
       stage_start = MappingClock::now();
       post_ba_tracks = CompleteTracksForRegisteredImage(
-          graph, image_id, options.triangulation, reconstruction);
+          graph, image_id, options.triangulation, reconstruction, neighbors);
       summary.track_completion_seconds += ElapsedSeconds(stage_start);
       AccumulateTriangulationSummary(post_ba_tracks, &summary.track_completion);
     }
@@ -790,7 +763,12 @@ IncrementalTriangulatorSummary RetriangulateLocalNeighborhood(
   const Point3DId first_created_point_id = reconstruction->NextPoint3DId();
   std::set<ImageId> local_image_ids;
   local_image_ids.insert(image_id);
-  for (const MatchGraphEdge& edge : FindVerifiedNeighbors(graph, image_id)) {
+  const auto* neighbors = triangulator_cache == nullptr
+      ? nullptr : &triangulator_cache->verified_neighbors;
+  const auto local_edges = neighbors == nullptr
+      ? FindVerifiedNeighborsInPairOrder(graph, image_id) : std::vector<MatchGraphEdge>{};
+  const auto& edges = neighbors == nullptr ? local_edges : neighbors->ForImage(image_id);
+  for (const MatchGraphEdge& edge : edges) {
     const ImageId neighbor_id = edge.OtherImageId(image_id);
     if (reconstruction->IsImageRegistered(neighbor_id) &&
         (local_window == nullptr || local_window->count(neighbor_id) != 0)) {
@@ -819,7 +797,7 @@ IncrementalTriangulatorSummary RetriangulateLocalNeighborhood(
   }
   const IncrementalTriangulatorSummary completion =
       CompleteTracksForRegisteredImage(graph, image_id, options,
-                                       reconstruction);
+                                       reconstruction, neighbors);
   summary.num_completed_observations += completion.num_completed_observations;
   summary.num_merged_points += completion.num_merged_points;
   summary.num_merged_observations += completion.num_merged_observations;
@@ -864,7 +842,8 @@ std::optional<ImageId> SelectNextImage(
     const IncrementalMapperOptions& options,
     const Reconstruction& reconstruction) {
   const std::vector<ImageCandidate> candidates =
-      CollectImageCandidates(graph, options, reconstruction);
+      CollectImageCandidates(graph, options, reconstruction,
+                             VerifiedNeighborIndex(graph));
   if (candidates.empty()) {
     return std::nullopt;
   }
@@ -952,7 +931,7 @@ IncrementalMappingSummary RunIncrementalMapping(
     }
   }
 
-  const auto candidate_neighbors = BuildCandidateNeighborIndex(graph);
+  const auto& candidate_neighbors = triangulator_cache.verified_neighbors;
   // Use the same public traversal budget before and after BA. A correspondence
   // outside the reprojection gate can become attachable only after refinement.
   const auto& completion_options = options.mapper.triangulation;
@@ -1135,9 +1114,9 @@ IncrementalMappingSummary RunIncrementalMapping(
   while (summary.registrations.size() < options.max_num_registrations) {
     const auto candidate_start = MappingClock::now();
     const auto candidates = CollectImageCandidates(
-        graph, options.mapper, *reconstruction, &options.allowed_image_ids,
-        &registration_trials, options.max_num_registration_trials_per_image,
-        &candidate_neighbors);
+        graph, options.mapper, *reconstruction, candidate_neighbors,
+        &options.allowed_image_ids, &registration_trials,
+        options.max_num_registration_trials_per_image);
     summary.candidate_selection_seconds += ElapsedSeconds(candidate_start);
     bool registered_any_image = false;
     for (const auto& candidate : candidates) {
