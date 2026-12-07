@@ -564,6 +564,62 @@ class ColmapDatabaseImportTest(unittest.TestCase):
             self.assertFalse((root / "result.db").exists())
             self.assertFalse(list(root.glob(".colite-export-*")))
 
+    def test_export_decodes_each_feature_once_and_rejects_changed_source(self):
+        def create_typed_database(path, _):
+            with closing(sqlite3.connect(path)) as db, db:
+                db.executescript("""
+                    CREATE TABLE cameras(camera_id,model,width,height,params,prior_focal_length);
+                    CREATE TABLE images(image_id,name,camera_id);
+                    CREATE TABLE keypoints(image_id,rows,cols,data);
+                    CREATE TABLE descriptors(image_id,type,rows,cols,data);
+                    CREATE TABLE matches(pair_id,rows,cols,data);
+                    CREATE TABLE two_view_geometries(pair_id,rows,cols,data,config,F,E,H,qvec,tvec);
+                    CREATE TABLE rigs(rig_id,ref_sensor_id,ref_sensor_type);
+                    CREATE TABLE rig_sensors(rig_id);
+                    CREATE TABLE frames(frame_id,rig_id);
+                    CREATE TABLE frame_data(frame_id,data_id,sensor_id,sensor_type);
+                """)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _, descriptors = self.fixture(root / "source.db")
+            workspace = root / "workspace"
+            imported = self.run_import(root / "source.db", workspace)
+            self.assertEqual(imported.returncode, 0, imported.stderr)
+            target = root / "result.db"
+            with mock.patch.object(exporter, "create_database", side_effect=create_typed_database):
+                with mock.patch.object(exporter, "read_feature", wraps=read_feature) as decode:
+                    report = exporter.export_workspace(workspace, target)
+                    self.assertEqual(decode.call_count, 2)
+                self.assertEqual(report["images"], 2)
+                with closing(sqlite3.connect(target)) as db:
+                    self.assertEqual(db.execute("SELECT data FROM descriptors WHERE image_id=7").fetchone()[0],
+                                     descriptors.tobytes())
+
+                occupied = root / "occupied.db"
+
+                def create_with_contender(path, colmap):
+                    create_typed_database(path, colmap)
+                    occupied.write_bytes(b"keep existing")
+
+                with mock.patch.object(exporter, "create_database", side_effect=create_with_contender):
+                    with self.assertRaises(FileExistsError):
+                        exporter.export_workspace(workspace, occupied)
+                self.assertEqual(occupied.read_bytes(), b"keep existing")
+
+                def change_after_read(path):
+                    feature = read_feature(path)
+                    if path.name == "7.bin":
+                        with path.open("ab") as stream:
+                            stream.write(b"changed")
+                    return feature
+
+                changed = root / "changed.db"
+                with mock.patch.object(exporter, "read_feature", side_effect=change_after_read):
+                    with self.assertRaisesRegex(ValueError, "Source workspace changed during export"):
+                        exporter.export_workspace(workspace, changed)
+                self.assertFalse(changed.exists())
+
     def test_quantization_invalidates_matching_cache_and_keeps_affine_shape(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

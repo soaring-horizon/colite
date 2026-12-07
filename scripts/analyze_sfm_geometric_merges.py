@@ -12,7 +12,14 @@ import numpy as np
 
 
 def quaternion_rotation(values: list[float]) -> np.ndarray:
-    w, x, y, z = values
+    if not all(math.isfinite(value) for value in values):
+        raise ValueError("Non-finite camera quaternion")
+    scale = max(map(abs, values))
+    if scale == 0:
+        raise ValueError("Zero camera quaternion")
+    scaled = [value / scale for value in values]
+    length = math.hypot(*scaled)
+    w, x, y, z = (value / length for value in scaled)
     return np.array(
         [
             [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
@@ -74,7 +81,7 @@ def project(camera, image, xyz: np.ndarray) -> np.ndarray | None:
     model, params = camera
     rotation, translation, _, _ = image
     local = rotation @ xyz + translation
-    if local[2] <= 0:
+    if not np.all(np.isfinite(local)) or local[2] <= 0:
         return None
     x, y = local[:2] / local[2]
     if model == "SIMPLE_RADIAL":
@@ -116,6 +123,10 @@ def main() -> None:
     parser.add_argument("--max_path_depth", type=int, default=4)
     parser.add_argument("--json", type=Path)
     args = parser.parse_args()
+    if not math.isfinite(args.radius_pixels) or args.radius_pixels <= 0:
+        parser.error("--radius_pixels must be finite and positive")
+    if not math.isfinite(args.max_error) or args.max_error < 0:
+        parser.error("--max_error must be finite and nonnegative")
     cameras, images, points = read_model(args.model)
     adjacency = defaultdict(list)
     if args.verified:
@@ -136,21 +147,32 @@ def main() -> None:
     for xyz, track in points.values():
         for image_id, _ in track[:1]:
             image = images[image_id]
-            depths.append(float((image[0] @ xyz + image[1])[2]))
-            params = cameras[image[2]][1]
-            focals.append(float(params[0]))
-    radius = float(np.median(depths) / np.median(focals) * args.radius_pixels)
+            depth = float((image[0] @ xyz + image[1])[2])
+            focal = float(cameras[image[2]][1][0])
+            if math.isfinite(depth) and depth > 0 and math.isfinite(focal) and focal > 0:
+                depths.append(depth)
+                focals.append(focal)
+    median_depth = float(np.median(depths)) if depths else None
+    median_focal = float(np.median(focals)) if focals else None
+    radius = None if median_depth is None else median_depth / median_focal * args.radius_pixels
+    if radius is not None and (not math.isfinite(radius) or radius <= 0):
+        raise ValueError("Search radius is outside the numerical range")
     grid: dict[tuple[int, int, int], list[int]] = {}
-    for point_id, (xyz, _) in points.items():
-        cell = tuple(np.floor(xyz / radius).astype(np.int64))
-        grid.setdefault(cell, []).append(point_id)
+    cells = {}
+    if radius is not None:
+        for point_id, (xyz, track) in points.items():
+            if not track or not np.all(np.isfinite(xyz)):
+                continue
+            cell = tuple(math.floor(float(value) / radius) for value in xyz)
+            cells[point_id] = cell
+            grid.setdefault(cell, []).append(point_id)
 
     offsets = list(itertools.product((-1, 0, 1), repeat=3))
     tested = 0
     disjoint = 0
     accepted = []
-    for point_id, (xyz, track) in points.items():
-        cell = tuple(np.floor(xyz / radius).astype(np.int64))
+    for point_id, cell in cells.items():
+        xyz, track = points[point_id]
         image_ids = {image_id for image_id, _ in track}
         for offset in offsets:
             neighbor = tuple(cell[i] + offset[i] for i in range(3))
@@ -177,10 +199,10 @@ def main() -> None:
                         valid = False
                         break
                     error = float(np.linalg.norm(predicted - image[3][point2d_idx]))
-                    max_error = max(max_error, error)
-                    if max_error > args.max_error:
+                    if not math.isfinite(error) or error > args.max_error:
                         valid = False
                         break
+                    max_error = max(max_error, error)
                 if valid:
                     path_distance = (
                         bounded_track_distance(
@@ -217,8 +239,8 @@ def main() -> None:
             greedy_by_path[str(max_depth)] = len(selected)
     result = {
         "points": len(points),
-        "median_depth": float(np.median(depths)),
-        "median_focal": float(np.median(focals)),
+        "median_depth": median_depth,
+        "median_focal": median_focal,
         "search_radius": radius,
         "nearby_pairs": tested,
         "disjoint_view_pairs": disjoint,
@@ -247,10 +269,11 @@ def main() -> None:
             greedy_by_path if args.verified else None
         ),
     }
-    print(json.dumps(result, ensure_ascii=False, indent=2))
+    text = json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False)
+    print(text)
     if args.json:
         args.json.parent.mkdir(parents=True, exist_ok=True)
-        args.json.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+        args.json.write_text(text + "\n", encoding="utf-8")
 
 
 if __name__ == "__main__":
