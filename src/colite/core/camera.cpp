@@ -449,6 +449,12 @@ bool Camera::HasBogusParams(const double min_focal_length_ratio,
       return true;
     }
   }
+  const auto& principal = spec.principal_point_idxs;
+  if (principal.size() == 2 &&
+      (params[principal[0]] < 0.0 || params[principal[0]] > width ||
+       params[principal[1]] < 0.0 || params[principal[1]] > height)) {
+    return true;
+  }
   for (const std::size_t idx : spec.distortion_idxs) {
     if (std::abs(params[idx]) > max_extra_param) {
       return true;

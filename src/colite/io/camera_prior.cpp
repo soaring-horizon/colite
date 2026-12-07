@@ -212,11 +212,12 @@ std::optional<std::string> ReadIfdAsciiValue(
     const std::size_t value_offset =
         count <= 4 ? entry_offset + 8
                    : ReadUInt32(tiff, entry_offset + 8, little_endian);
-    if (value_offset + count > tiff.size()) return std::nullopt;
-    std::string value(
-        reinterpret_cast<const char*>(tiff.data() + value_offset), count);
-    while (!value.empty() &&
-           (value.back() == '\0' || value.back() == ' ')) {
+    if (value_offset > tiff.size() || count > tiff.size() - value_offset) {
+      return std::nullopt;
+    }
+    const auto* begin = reinterpret_cast<const char*>(tiff.data() + value_offset);
+    std::string value(begin, std::find(begin, begin + count, '\0'));
+    while (!value.empty() && value.back() == ' ') {
       value.pop_back();
     }
     return value.empty() ? std::nullopt

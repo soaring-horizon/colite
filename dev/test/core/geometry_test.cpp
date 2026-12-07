@@ -167,6 +167,18 @@ TEST(GeometryTest, TriangulatesPointFromTwoViews) {
 
   ASSERT_TRUE(triangulated.has_value());
   EXPECT_NEAR((triangulated.value() - point_world).norm(), 0.0, 1e-9);
+  const Eigen::Vector2d x1 =
+      cam1_from_world.TransformPoint(point_world).hnormalized();
+  const Eigen::Vector2d x2 =
+      cam2_from_world.TransformPoint(point_world).hnormalized();
+  Eigen::Matrix<double, 3, 4> p1, p2;
+  p1 << Eigen::Matrix3d::Identity(), cam1_from_world.t_cw;
+  p2 << Eigen::Matrix3d::Identity(), cam2_from_world.t_cw;
+  const auto scaled = TriangulatePointFromNormalized(1e-14 * p1, x1,
+                                                    1e-14 * p2, x2);
+  ASSERT_TRUE(scaled);
+  EXPECT_TRUE(scaled->isApprox(point_world, 1e-10));
+  EXPECT_FALSE(TriangulatePointFromNormalized(p1, x1, p1, x1));
 }
 
 TEST(GeometryTest, ComputesTriangulationAngle) {

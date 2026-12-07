@@ -46,6 +46,26 @@ TEST(ImageReaderTest, RejectsInvalidOrientation) {
   EXPECT_THROW(ApplyExifOrientation(LabeledImage(), 9), std::invalid_argument);
 }
 
+TEST(ImageReaderTest, CameraMetadataStopsAtAsciiTerminator) {
+  const auto path =
+      std::filesystem::temp_directory_path() / "colite_exif_camera_name.jpg";
+  const std::uint8_t jpeg[] = {
+      0xFF, 0xD8, 0xFF, 0xE1, 0, 61, 'E', 'x', 'i', 'f', 0, 0,
+      'I', 'I', 42, 0, 8, 0, 0, 0, 2, 0,
+      0x0F, 1, 2, 0, 9, 0, 0, 0, 38, 0, 0, 0,
+      0x69, 0x87, 4, 0, 1, 0, 0, 0, 47, 0, 0, 0, 0, 0, 0, 0,
+      'A', 'C', 'M', 'E', 0, 'p', 'a', 'd', 0, 0, 0, 0, 0, 0, 0,
+      0xFF, 0xD9};
+  {
+    std::ofstream file(path, std::ios::binary);
+    file.write(reinterpret_cast<const char*>(jpeg), sizeof(jpeg));
+  }
+  const auto metadata = ReadExifCameraMetadata(path);
+  std::filesystem::remove(path);
+  ASSERT_TRUE(metadata.make);
+  EXPECT_EQ(*metadata.make, "ACME");
+}
+
 TEST(ImageReaderTest, HeaderDimensionsMatchDecodedExifOrientations) {
   const auto root = std::filesystem::temp_directory_path() / "colite_header_dimensions_test";
   std::filesystem::create_directories(root);

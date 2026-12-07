@@ -1,5 +1,4 @@
-#ifndef __PARALLEL_H__
-#define __PARALLEL_H__
+#pragma once
 
 #include <functional>
 #include <type_traits>
@@ -67,5 +66,3 @@ private:
 int getThreadIndex();
 
 } // namespace parallel
-
-#endif

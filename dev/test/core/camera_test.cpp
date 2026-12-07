@@ -219,6 +219,12 @@ TEST(CameraModelTest, DetectsBogusButStructurallyValidParameters) {
   camera.params[3] = 2.0;
   EXPECT_TRUE(camera.VerifyParams());
   EXPECT_TRUE(camera.HasBogusParams());
+  camera.params[3] = 0.0;
+  camera.params[1] = static_cast<double>(camera.width);
+  EXPECT_FALSE(camera.HasBogusParams());
+  camera.params[1] += 1.0;
+  EXPECT_TRUE(camera.VerifyParams());
+  EXPECT_TRUE(camera.HasBogusParams());
 }
 
 TEST(CameraTest, PinholeProjectionAndUnprojectionRoundTrip) {
