@@ -2124,12 +2124,13 @@ std::size_t RunPatchMatchForWorkspace(
   std::vector<ImageId> external_source_ids;
   std::unordered_map<ImageId, std::size_t> external_source_indices;
   if (run_geometric_refinement) {
-    for (const auto& result : results) {
+    for (auto& result : results) {
+      // Refinement must start from the same normals on cold and resumed runs.
+      // The public photometric maps use normals facing the reference camera.
+      mvs::OrientNormalMapTowardsCamera(result.view, &result.result.normal_map);
       if (!result.reused_photometric) {
-        auto normal = result.result.normal_map;
-        mvs::OrientNormalMapTowardsCamera(result.view, &normal);
         WriteDenseMaps(output_path, result.image.name, false, result.result.depth_map,
-                       normal, result.result.cost_map, cli_options);
+                       result.result.normal_map, result.result.cost_map, cli_options);
       }
       const auto graph = output_path / "stereo/consistency_graphs" / DenseMapFileName(result.image.name, false);
       if (cli_options.patch_match_write_consistency_graph &&

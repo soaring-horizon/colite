@@ -1125,6 +1125,14 @@ TEST(ReconMvsExeTest, PipelineInvalidatesOwnedPhotometricMapsWhenInputsOrParamet
   }
   ASSERT_EQ(RunFixturePatchMatchStereo(standalone, out, err), 0) << err.str();
   EXPECT_TRUE(reused());  // Changing the entry point preserves the resolved key.
+  const auto geometry = root / "stereo/depth_maps/image1.jpg.geometric.bin";
+  const auto resumed_geometry = ReadTextFile(geometry);
+  auto forced = standalone;
+  forced.push_back("--force");
+  ASSERT_EQ(RunFixturePatchMatchStereo(forced, out, err), 0) << err.str();
+  EXPECT_FALSE(reused());
+  EXPECT_EQ(ReadTextFile(geometry), resumed_geometry);
+  ASSERT_EQ(RunFixturePatchMatchStereo(standalone, out, err), 0) << err.str();
   standalone.push_back("--resume");
   out.str("");
   ASSERT_EQ(RunFixturePatchMatchStereo(standalone, out, err), 0) << err.str();
