@@ -3782,7 +3782,8 @@ void FilterPatchMatchStereoResult(
       if (valid_normal && normal.cast<double>().dot(*point_camera) > 0) normal = -normal;
       const Eigen::Vector3d world_normal = rotation * normal.cast<double>();
       for (std::size_t source = 0; valid_normal && source < source_views.size(); ++source) {
-        if (probabilities->at(source).Get(row, col) < min_probability) continue;
+        const float probability = probabilities->at(source).Get(row, col);
+        if (!(probability >= min_probability)) continue;
         const Eigen::Vector3d ray = source_centers[source] - point_world;
         if (CosineBetween(center - point_world, ray) > min_cosine ||
             world_normal.dot(ray) <= 0.0) continue;
