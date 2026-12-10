@@ -1,6 +1,6 @@
 # 构建与安装
 
-Colite 0.2.0 使用 C++17，需要 CMake 3.20 或更新版本。CLI 可单独构建；桌面端另外需要 **Qt 5.15.2**（精确版本）、Widgets、OpenGL 和 libpng。下面的 CPU 配置适合首次构建，不需要 NVIDIA 显卡。
+Colite 使用 C++17，需要 CMake 3.20 或更新版本。CLI 可单独构建，桌面端另外需要 **Qt 5.15.2**（精确版本）、Widgets、OpenGL 和 libpng。下面的 CPU 配置适合首次构建。
 
 现有安装包的启动和已验证范围见[桌面使用说明](docs/desktop_user_guide.md)和[版本说明](docs/release_notes.md)。
 
@@ -46,7 +46,7 @@ sudo apt install p7zip-full libgl1-mesa-dev libpng-dev libxcb-xinerama0 \
   libxkbcommon-x11-0 fonts-noto-cjk
 python3 scripts/fetch_qt.py --platform linux --destination dev/output/sdk/qt --cache dev/output/sdk/qt-downloads
 cmake -S . -B dev/output/linux-desktop/build -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_PREFIX_PATH="$PWD/output/sdk/qt/5.15.2/gcc_64" \
+  -DCMAKE_PREFIX_PATH="$PWD/dev/output/sdk/qt/5.15.2/gcc_64" \
   -DCOLITE_BUILD_GUI=ON -DCOLITE_BUILD_TESTS=ON -DCOLITE_ENABLE_AVX2=OFF \
   -DCOLITE_ENABLE_CUDA_SIFT=OFF -DCOLITE_ENABLE_CUDA_MATCHER=OFF -DCOLITE_ENABLE_CUDA_MVS=OFF
 cmake --build dev/output/linux-desktop/build --parallel 2

@@ -1,5 +1,15 @@
 # 版本说明
 
+## 0.2.2 · 2026-12-10
+
+本次发布提供源码 ZIP 和 TAR.GZ，可按[构建与安装](../INSTALL.md)编译 CPU 或 CUDA 版本。预编译程序包计划随 0.3.0 等后续较大版本提供。
+
+- 增量建图复用匹配邻接索引。去畸变复用相同内参的映射，并对不同内参的图像分批并行读写。
+- CPU PatchMatch 复用平面投影参数，稠密融合减少重复解码。桌面端支持调整几何过滤阈值，续跑可复用有效的光度深度图。
+- 修复 COLMAP 数据库互通、CUDA 工作区恢复、Windows 路径与运行库、Poisson 空网格和纹理边界问题。
+
+发布前，本机 Windows x64 CPU 和 CUDA 构建分别通过 583 项和 627 项测试，均无失败。Building-18 的开发候选通过 GUI 启动、重建与七阶段续跑。 [分阶段实测](../dev/doc/0.2.x_p0_p1_validation.md)
+
 ## 0.2.1 · 2026-11-29
 
 本次提供 Windows x64 CPU ZIP 和 Windows x64 CUDA `sm_89` ZIP。Ubuntu DEB 可从 0.2.0 获取，Linux 源码构建可参考[构建与安装](../INSTALL.md)。
