@@ -24,7 +24,7 @@ def main():
     root = args.work.resolve()
     shutil.copytree(args.prefix, root / "opt/colite", symlinks=True)
     record = json.loads((args.prefix / "package-identity.json").read_text())
-    dependencies = {"libc6 (>= 2.35)", "fonts-noto-cjk"}
+    dependencies = {"libc6 (>= 2.35)", "fonts-noto-cjk", "xdg-utils"}
     for name, source in record["host_libraries"].items():
         if name in ("libc.so.6", "libm.so.6", "libpthread.so.0", "libdl.so.2", "librt.so.1", "libresolv.so.2"):
             continue

@@ -15,6 +15,7 @@
 
 #include <Eigen/Geometry>
 
+#include "colite/core/geometry.h"
 #include "colite/sfm/observation_manager.h"
 
 namespace colite {
@@ -355,8 +356,10 @@ ModelMergeSummary MergeReconstructions(
   }
   const std::vector<PointPair> pairs =
       CollectPointPairs(graph, *target, source);
+  const auto min_correspondences =
+      std::max<std::size_t>(3, options.min_num_correspondences);
   summary.num_correspondences = pairs.size();
-  if (pairs.size() < options.min_num_correspondences) {
+  if (pairs.size() < min_correspondences) {
     summary.message = "Too few verified 3D-3D correspondences";
     return summary;
   }
@@ -367,8 +370,7 @@ ModelMergeSummary MergeReconstructions(
   const SimilarityTransform transform = EstimateRobustSimilarity(
       pairs, options, *target, source, threshold, &inliers);
   summary.num_inliers = inliers.size();
-  if (!transform.valid ||
-      inliers.size() < options.min_num_correspondences) {
+  if (!transform.valid || inliers.size() < min_correspondences) {
     summary.message = "Robust Sim(3) alignment failed";
     return summary;
   }
@@ -381,20 +383,78 @@ ModelMergeSummary MergeReconstructions(
             .norm());
   }
 
+  if (!std::isfinite(options.max_intrinsic_projection_difference_px) ||
+      options.max_intrinsic_projection_difference_px < 0.0) {
+    summary.message = "Invalid merge intrinsic projection tolerance";
+    return summary;
+  }
+
+  std::vector<ImageId> new_images;
+  for (const ImageId image_id : source.RegisteredImageIds()) {
+    if (!target->ExistsImage(image_id) || target->IsImageRegistered(image_id)) {
+      continue;
+    }
+    const Image& source_image = source.GetImage(image_id);
+    if (!source_image.cam_from_world.has_value()) {
+      continue;
+    }
+    const Camera& source_camera = source.GetCamera(source_image.camera_id);
+    const Camera& target_camera =
+        target->GetCamera(target->GetImage(image_id).camera_id);
+    if (source_camera.model_id != target_camera.model_id ||
+        source_camera.width != target_camera.width ||
+        source_camera.height != target_camera.height) {
+      summary.message =
+          "Incompatible camera model or dimensions for image " +
+          std::to_string(image_id);
+      return summary;
+    }
+    if (source_camera.params != target_camera.params) {
+      bool compared_projection = false;
+      for (const Point2D& point2d : source_image.points2d) {
+        if (!point2d.HasPoint3D() ||
+            !source.ExistsPoint3D(point2d.point3d_id)) {
+          continue;
+        }
+        const Eigen::Vector3d& point =
+            source.GetPoint3D(point2d.point3d_id).xyz;
+        const Pose3& pose = *source_image.cam_from_world;
+        const auto source_xy = ProjectWorldPoint(source_camera, pose, point);
+        if (!source_xy || !source_xy->allFinite()) {
+          continue;
+        }
+        const auto target_xy = ProjectWorldPoint(target_camera, pose, point);
+        if (!target_xy || !target_xy->allFinite() ||
+            (*target_xy - *source_xy).stableNorm() >
+                options.max_intrinsic_projection_difference_px) {
+          summary.message =
+              "Camera calibration difference exceeds merge tolerance for image " +
+              std::to_string(image_id);
+          return summary;
+        }
+        compared_projection = true;
+      }
+      if (!compared_projection) {
+        summary.message =
+            "Cannot compare camera calibration projections for image " +
+            std::to_string(image_id);
+        return summary;
+      }
+    }
+    new_images.push_back(image_id);
+  }
+  if (new_images.empty()) {
+    summary.message = "No new registered images to merge";
+    return summary;
+  }
+
   std::map<Point3DId, Point3DId> source_to_target;
   for (const std::size_t idx : inliers) {
     source_to_target[pairs[idx].source_id] = pairs[idx].target_id;
   }
 
-  for (const ImageId image_id : source.RegisteredImageIds()) {
-    if (target->IsImageRegistered(image_id)) {
-      continue;
-    }
+  for (const ImageId image_id : new_images) {
     const Image& source_image = source.GetImage(image_id);
-    if (!target->ExistsImage(image_id) ||
-        !source_image.cam_from_world.has_value()) {
-      continue;
-    }
     Image& target_image = target->GetImage(image_id);
     target_image.points2d = source_image.points2d;
     for (Point2D& point2d : target_image.points2d) {
@@ -445,9 +505,8 @@ ModelMergeSummary MergeReconstructions(
     }
   }
 
-  summary.success = summary.num_added_images > 0;
-  summary.message = summary.success ? "Reconstructions merged"
-                                    : "No new registered images to merge";
+  summary.success = true;
+  summary.message = "Reconstructions merged";
   return summary;
 }
 

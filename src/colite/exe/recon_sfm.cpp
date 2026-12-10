@@ -457,8 +457,13 @@ void ValidateOptions(const ReconSfmCliOptions& options) {
   }
   auto mapper = controllers::ColmapSfmMappingDefaults();
   controllers::ApplySfmMapperOptions(options.mapper_options, &mapper);
-  if (!options.feature_execution.masks.Empty()) {
-    FeatureMasks(options.image_path, ListImageFiles(options.image_path), options.feature_execution.masks);
+  const auto& masks = options.feature_execution.masks;
+  if (!masks.mask_path.empty() && !std::filesystem::is_directory(masks.mask_path)) {
+    throw std::invalid_argument("--ImageReader.mask_path must be an existing directory");
+  }
+  if (!masks.camera_mask_path.empty() &&
+      !std::filesystem::is_regular_file(masks.camera_mask_path)) {
+    throw std::invalid_argument("--ImageReader.camera_mask_path must be an existing file");
   }
 }
 

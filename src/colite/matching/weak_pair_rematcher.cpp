@@ -1,9 +1,10 @@
 #include "colite/matching/weak_pair_rematcher.h"
 
 #include <algorithm>
-#include <cmath>
+#include <chrono>
 #include <map>
 #include <memory>
+#include <utility>
 #include <vector>
 
 #include "colite/core/parallel.h"
@@ -11,14 +12,15 @@
 namespace colite {
 namespace {
 
-bool IsNearbyPair(const ImagePair& pair, std::size_t nearby_image_window) {
-  if (nearby_image_window == 0) {
-    return true;
-  }
-  const ImageId diff = pair.image_id1 > pair.image_id2
-                           ? pair.image_id1 - pair.image_id2
-                           : pair.image_id2 - pair.image_id1;
-  return diff <= nearby_image_window;
+bool IsNearbyPair(const ImagePair& pair, std::size_t nearby_image_window,
+                  const std::map<ImageId, std::size_t>& image_order) {
+  if (nearby_image_window == 0) return true;
+  const auto first = image_order.find(pair.image_id1);
+  const auto second = image_order.find(pair.image_id2);
+  if (first == image_order.end() || second == image_order.end()) return false;
+  const auto lo = std::min(first->second, second->second);
+  const auto hi = std::max(first->second, second->second);
+  return hi - lo <= nearby_image_window;
 }
 
 bool IsUsableGeometry(const TwoViewGeometry& geometry) {
@@ -29,7 +31,6 @@ struct RematchCandidate {
   bool checked = false;
   bool rematched = false;
   bool improved = false;
-  std::vector<FeatureMatch> matches;
   TwoViewGeometry geometry;
   GuidedDescriptorMatchingStats guided_stats;
   double geometry_verification_seconds = 0.0;
@@ -47,7 +48,8 @@ WeakPairRematchingSummary RematchWeakImagePairs(
     const std::map<ImageId, Camera>& cameras_by_image,
     const WeakPairRematchingOptions& options,
     MatchGraph* graph,
-    const PreparedFeatureMatcherCache* prepared_cache) {
+    const PreparedFeatureMatcherCache* prepared_cache,
+    const std::vector<ImageId>& image_ids) {
   WeakPairRematchingSummary summary;
   if (graph == nullptr) {
     return summary;
@@ -62,6 +64,15 @@ WeakPairRematchingSummary RematchWeakImagePairs(
     }
     return result;
   }();
+
+  std::map<ImageId, std::size_t> image_order;
+  if (image_ids.empty()) {
+    for (const auto& entry : graph->features) {
+      image_order.emplace(entry.first, image_order.size());
+    }
+  } else {
+    for (std::size_t i = 0; i < image_ids.size(); ++i) image_order.emplace(image_ids[i], i);
+  }
 
   std::vector<RematchCandidate> candidates(pairs.size());
   PreparedFeatureMatcherCache owned_prepared;
@@ -82,7 +93,7 @@ WeakPairRematchingSummary RematchWeakImagePairs(
               pairs[static_cast<std::size_t>(pair_idx)];
           RematchCandidate& candidate =
               candidates[static_cast<std::size_t>(pair_idx)];
-          if (!IsNearbyPair(pair, options.nearby_image_window)) {
+          if (!IsNearbyPair(pair, options.nearby_image_window, image_order)) {
             continue;
           }
           candidate.checked = true;
@@ -109,50 +120,32 @@ WeakPairRematchingSummary RematchWeakImagePairs(
               FindMatches(*graph, pair.image_id1, pair.image_id2);
           const std::size_t old_num_matches =
               old_matches == nullptr ? 0 : old_matches->size();
-          const std::vector<FeatureMatch> guided_matches =
+          auto guided_matches =
               MatchPreparedFeaturePairGuided(
                   *camera1, *features1, *prepared1_it->second,
                   *camera2, *features2, *prepared2_it->second, *old_geometry,
                   options.guided_matching.max_sampson_error_px,
                   options.relaxed_matching, &candidate.guided_stats);
           candidate.rematched = true;
-          if (guided_matches.size() <
-              old_num_inliers + options.min_inlier_gain) {
+          if (guided_matches.size() < old_num_inliers ||
+              guided_matches.size() - old_num_inliers < options.min_inlier_gain) {
             continue;
           }
 
-          // Match COLMAP's guided matching pipeline: the first-pass verifier
-          // estimates E/F/H and the guided matcher then updates only the
-          // inlier correspondences under that verified geometry. Running a
-          // second full E/F/H RANSAC here duplicates the expensive verifier
-          // and can classify the same pair differently solely from a new
-          // random sample order.
-          TwoViewGeometry new_geometry = *old_geometry;
-          new_geometry.inlier_matches = guided_matches;
-          const double old_inlier_ratio =
-              old_num_matches == 0
-                  ? 0.0
-                  : static_cast<double>(old_num_inliers) / old_num_matches;
-          const double new_inlier_ratio =
-              guided_matches.empty()
-                  ? 0.0
-                  : static_cast<double>(new_geometry.inlier_matches.size()) /
-                        guided_matches.size();
-          if (!IsUsableGeometry(new_geometry) ||
-              new_geometry.inlier_matches.size() <
-                  old_num_inliers + options.min_inlier_gain ||
-              new_inlier_ratio + 1e-12 < old_inlier_ratio) {
-            continue;
-          }
+          const auto verify_start = std::chrono::steady_clock::now();
+          candidate.geometry = *old_geometry;
+          candidate.improved = TryUpdateGuidedMatches(
+              *camera1, *features1, *camera2, *features2, options.verification,
+              old_num_matches, options.min_inlier_gain, std::move(guided_matches),
+              &candidate.geometry);
+          candidate.geometry_verification_seconds = std::chrono::duration<double>(
+              std::chrono::steady_clock::now() - verify_start).count();
 
-          candidate.matches = guided_matches;
-          candidate.geometry = new_geometry;
-          candidate.improved = true;
         }
       });
 
   for (std::size_t pair_idx = 0; pair_idx < pairs.size(); ++pair_idx) {
-    const RematchCandidate& candidate = candidates[pair_idx];
+    RematchCandidate& candidate = candidates[pair_idx];
     summary.num_checked_pairs += candidate.checked ? 1 : 0;
     summary.num_rematched_pairs += candidate.rematched ? 1 : 0;
     summary.candidate_generation_work_seconds +=
@@ -165,9 +158,9 @@ WeakPairRematchingSummary RematchWeakImagePairs(
       continue;
     }
     const ImagePair& pair = pairs[pair_idx];
-    SetMatches(graph, pair.image_id1, pair.image_id2, candidate.matches);
+    SetMatches(graph, pair.image_id1, pair.image_id2, candidate.geometry.inlier_matches);
     SetVerifiedGeometry(graph, pair.image_id1, pair.image_id2,
-                        candidate.geometry);
+                        std::move(candidate.geometry));
     ++summary.num_improved_pairs;
   }
 

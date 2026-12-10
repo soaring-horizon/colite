@@ -12,9 +12,10 @@ import tempfile
 import numpy as np
 from colite_workspace_features import read_feature, colmap_keypoints, colmap_descriptors
 from colite_workspace_geometry import read_geometries
-from convert_colmap_database_to_colite_workspace import CAMERA_MODELS, MAX_IMAGE_ID, POSE_PRIOR_COLUMNS, read_pose_priors
+from convert_colmap_database_to_colite_workspace import (
+    CAMERA_MODELS, MAX_IMAGE_ID, PARAM_COUNTS, POSE_PRIOR_COLUMNS, read_pose_priors,
+)
 
-PARAM_COUNTS = (3, 4, 4, 5, 8, 8, 12, 5, 4, 5, 12, 16)
 MODEL_IDS = {name: value for value, name in CAMERA_MODELS.items()}
 
 
@@ -103,34 +104,22 @@ def export_workspace(workspace, database, colmap="colmap", export_verified=True)
     workspace, database = Path(workspace).resolve(), Path(database).resolve()
     if database.exists(): raise ValueError("Output database must not exist")
     camera_path, image_path = workspace / "cameras.txt", workspace / "images.tsv"
+    identities = {camera_path: sha(camera_path), image_path: sha(image_path)}
     camera_data = cameras(camera_path)
     image_data = images(image_path, camera_data)
-    counts, identities, report = {}, {camera_path: sha(camera_path), image_path: sha(image_path)}, {}
+    counts, report = {}, {}
     prior_path = workspace / "colmap_pose_priors.tsv"
-    if prior_path.exists(): identities[prior_path] = sha(prior_path)
-    pose_priors = read_pose_priors(prior_path, {key: value[1] for key, value in image_data.items()})
-    for image_id in image_data:
-        path = workspace / "features" / f"{image_id}.bin"
-        feature = read_feature(path)
-        colmap_keypoints(feature)
-        _, quantization = colmap_descriptors(feature)
-        identities[path] = feature["sha256"]
-        counts[image_id] = len(feature["keypoints"])
-        report[str(image_id)] = dict(extractor=feature["extractor"], normalization=feature["normalization"],
-                                     keypoints=counts[image_id], **quantization)
+    pose_priors = []
+    if prior_path.exists():
+        identities[prior_path] = sha(prior_path)
+        pose_priors = read_pose_priors(prior_path, {key: value[1] for key, value in image_data.items()})
     raw_path = workspace / "matches/raw_matches.tsv"
-    if raw_path.exists(): identities[raw_path] = sha(raw_path)
-    raw_pairs = raw_rows = 0
-    for _, matches in match_pairs(raw_path, counts):
-        raw_pairs += 1
-        raw_rows += len(matches)
+    if raw_path.exists():
+        identities[raw_path] = sha(raw_path)
     verified_path = workspace / "matches/verified_matches.tsv"
-    verified_pairs = verified_rows = 0
     if export_verified and verified_path.exists():
         identities[verified_path] = sha(verified_path)
-        for geometry in read_geometries(verified_path, counts):
-            verified_pairs += 1
-            verified_rows += len(geometry["matches"])
+    raw_pairs = raw_rows = verified_pairs = verified_rows = 0
     database.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".colite-export-", dir=database.parent) as scratch:
         temporary = Path(scratch) / "database.db"
@@ -153,21 +142,30 @@ def export_workspace(workspace, database, colmap="colmap", export_verified=True)
                     connection.execute("INSERT INTO frames(frame_id,rig_id) VALUES(?,?)", (image_id, camera_id))
                     connection.execute("INSERT INTO frame_data(frame_id,data_id,sensor_id,sensor_type) VALUES(?,?,?,0)", (image_id, image_id, camera_id))
                     connection.execute("INSERT INTO images(image_id,name,camera_id) VALUES(?,?,?)", (image_id, name, camera_id))
-                    feature = read_feature(workspace / "features" / f"{image_id}.bin")
-                    if feature["sha256"] != identities[workspace / "features" / f"{image_id}.bin"]:
-                        raise ValueError("Source feature changed during export")
+                    path = workspace / "features" / f"{image_id}.bin"
+                    feature = read_feature(path)
+                    identities[path] = feature["sha256"]
                     keypoints = colmap_keypoints(feature)
-                    descriptors, _ = colmap_descriptors(feature)
+                    descriptors, quantization = colmap_descriptors(feature)
+                    counts[image_id] = len(keypoints)
+                    report[str(image_id)] = dict(extractor=feature["extractor"],
+                        normalization=feature["normalization"], keypoints=len(keypoints),
+                        **quantization)
                     connection.execute("INSERT INTO keypoints(image_id,rows,cols,data) VALUES(?,?,?,?)",
                                        (image_id, *keypoints.shape, keypoints.tobytes(order="C")))
                     connection.execute("INSERT INTO descriptors(image_id,type,rows,cols,data) VALUES(?,?,?,?,?)",
                                        (image_id, feature["extractor"] - 1, len(descriptors), descriptors.shape[1] * descriptors.itemsize,
                                         descriptors.tobytes(order="C")))
-                for (first, second), matches in match_pairs(raw_path, counts):
-                    connection.execute("INSERT INTO matches(pair_id,rows,cols,data) VALUES(?,?,2,?)",
-                                       (first * MAX_IMAGE_ID + second, len(matches), matches.tobytes()))
-                if export_verified:
+                if raw_path in identities:
+                    for (first, second), matches in match_pairs(raw_path, counts):
+                        connection.execute("INSERT INTO matches(pair_id,rows,cols,data) VALUES(?,?,2,?)",
+                                           (first * MAX_IMAGE_ID + second, len(matches), matches.tobytes()))
+                        raw_pairs += 1
+                        raw_rows += len(matches)
+                if verified_path in identities:
                     for geometry in read_geometries(verified_path, counts):
+                        verified_pairs += 1
+                        verified_rows += len(geometry["matches"])
                         def matrix_blob(name):
                             matrix = geometry[name]
                             return None if matrix is None else np.asarray(matrix, dtype="<f8").tobytes(order="C")
@@ -190,8 +188,11 @@ def export_workspace(workspace, database, colmap="colmap", export_verified=True)
             connection.close()
         if any(sha(path) != expected for path, expected in identities.items()):
             raise ValueError("Source workspace changed during export")
-        # Publish without overwriting a concurrently created destination.
-        os.link(temporary, database)
+        # Windows rename fails if the destination exists. POSIX rename replaces it.
+        if os.name == "nt":
+            temporary.rename(database)
+        else:
+            os.link(temporary, database)
     return dict(cameras=len(camera_data), images=len(image_data), pose_prior_metadata=len(pose_priors),
                 raw_pairs=raw_pairs, raw_matches=raw_rows,
                 verified_geometries=verified_pairs, verified_matches=verified_rows, geometric_verification_required=not bool(verified_pairs), features=report)

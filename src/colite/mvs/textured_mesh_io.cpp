@@ -11,6 +11,8 @@
 
 #include <opencv2/imgcodecs.hpp>
 
+#include "colite/io/image_reader.h"
+#include "colite/io/ply_texture_path.h"
 #include "colite/mvs/meshing.h"
 
 namespace colite::mvs {
@@ -98,7 +100,7 @@ void WriteTexturedTriangleMesh(const std::filesystem::path& directory,
   }
   stream.close();
   if (!stream) throw std::runtime_error("Failed to finish textured PLY");
-  if (!cv::imwrite((directory / "texture.png").string(), mesh.texture_atlas)) {
+  if (!WriteImageFile(directory / "texture.png", mesh.texture_atlas)) {
     throw std::runtime_error("Failed to write texture atlas");
   }
   if (write_obj) WriteTexturedObj(directory, mesh);
@@ -111,7 +113,19 @@ TexturedTriangleMesh ReadTexturedTriangleMesh(const std::filesystem::path& path)
   if (result.face_uvs.size() != result.mesh.triangles.size() * 3 || texture_file.empty()) {
     throw std::runtime_error("PLY is missing texture coordinates or TextureFile metadata");
   }
-  result.texture_atlas = cv::imread((path.parent_path() / texture_file).string(), cv::IMREAD_COLOR);
+  const auto atlas = ResolvePlyTexturePath(path, texture_file);
+  const auto atlas_size = std::filesystem::file_size(atlas);
+  if (atlas_size == 0 || atlas_size > std::numeric_limits<int>::max()) {
+    throw std::runtime_error("Invalid PLY texture atlas size");
+  }
+  std::ifstream file(atlas, std::ios::binary);
+  if (!file) throw std::runtime_error("Failed to open PLY texture atlas");
+  // Read through the filesystem path so Unicode atlas names work on Windows.
+  std::vector<unsigned char> bytes(static_cast<std::size_t>(atlas_size));
+  if (!file.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()))) {
+    throw std::runtime_error("Failed to read PLY texture atlas");
+  }
+  result.texture_atlas = cv::imdecode(bytes, cv::IMREAD_COLOR | cv::IMREAD_IGNORE_ORIENTATION);
   if (result.texture_atlas.empty()) throw std::runtime_error("Failed to read PLY texture atlas");
   return result;
 }

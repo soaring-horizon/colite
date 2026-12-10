@@ -9,14 +9,14 @@ Colite 0.2.0 使用 C++17，需要 CMake 3.20 或更新版本。CLI 可单独构
 准备 Visual Studio 的 C++ 桌面工作负载、CMake、vcpkg、Python、NumPy 和 7-Zip。默认脚本支持 VS 2019，VS 2022 需选择对应生成器和 triplet。
 
 ```powershell
-python scripts/fetch_qt.py --platform windows --destination output/sdk/qt --cache output/sdk/qt-downloads
+python scripts/fetch_qt.py --platform windows --destination dev/output/sdk/qt --cache dev/output/sdk/qt-downloads
 python -m pip install numpy
-./scripts/build_windows.ps1 -QtRoot output/sdk/qt/5.15.2/msvc2019_64 -VcpkgRoot C:/path/to/vcpkg
+./scripts/build_windows.ps1 -QtRoot dev/output/sdk/qt/5.15.2/msvc2019_64 -VcpkgRoot C:/path/to/vcpkg
 ```
 
-VS 2022 追加 `-Generator 'Visual Studio 17 2022' -Triplet x64-windows-colite-v143`。脚本构建并测试 GUI/CLI，安装和部署 DLL；默认入口是 `output/windows-release/install/bin/colite_gui.exe`，同目录有 `colite.exe`。不要单独移动两个 EXE，运行库和 Qt 插件在安装目录中。
+VS 2022 追加 `-Generator 'Visual Studio 17 2022' -Triplet x64-windows-colite-v143`。脚本构建并测试 GUI/CLI，安装和部署 DLL；默认入口是 `dev/output/windows-release/install/bin/colite_gui.exe`，同目录有 `colite.exe`。不要单独移动两个 EXE，运行库和 Qt 插件在安装目录中。
 
-需要 CUDA 时，准备驱动和与 MSVC/目标显卡兼容的 CUDA Toolkit，再给脚本传入 `-Cuda -CudaToolkitRoot <toolkit路径> -CudaArchitectures <计算能力>`。用独立的 `-BuildRoot` 和 `-InstallRoot` 可同时保留 CPU 版。显卡架构由构建者指定，不能从一次开发机验证推断所有硬件适用。
+需要 CUDA 时，准备驱动和与 MSVC/目标显卡兼容的 CUDA Toolkit，再给脚本传入 `-Cuda -CudaToolkitRoot <toolkit路径> -CudaArchitectures <计算能力>`。脚本把 CUDA 构建和安装放在 `dev/output/windows-release-cuda/`，CPU 版放在 `dev/output/windows-release/`。显卡架构由构建者指定，不能从一次开发机验证推断所有硬件适用。
 
 ## Ubuntu 22.04 / 24.04 x64
 
@@ -33,28 +33,28 @@ sudo apt install python3-numpy
 cmake --preset wsl-release
 cmake --build --preset wsl-release --parallel 2
 ctest --preset wsl-release
-cmake --install build-wsl-release --prefix "$PWD/output/cli-install"
+cmake --install dev/output/build-wsl-release --prefix "$PWD/output/cli-install"
 ./output/cli-install/bin/colite --version
 ```
 
-这些 preset 也可在原生 Linux 使用。CUDA CLI 用 `wsl-colite-cuda` preset，可通过 `-DCMAKE_CUDA_COMPILER=...` 和 `-DCMAKE_CUDA_ARCHITECTURES=...` 选择工具链和架构。无 AVX2 的 CPU 构建时请加 `-DCOLITE_ENABLE_AVX2=OFF`。
+这些 preset 也可在原生 Linux 使用。CUDA CLI 用 `wsl-colite-cuda` preset，可通过 `-DCMAKE_CUDA_COMPILER=...` 和 `-DCMAKE_CUDA_ARCHITECTURES=...` 选择工具链和架构。未指定架构时使用 75（Turing，含 PTX），也可通过 `CUDAARCHS` 覆盖。x86 构建默认包含运行时选择的 AVX2/FMA 内核，其他架构使用标量内核。需要纯标量的 x86 构建时可加 `-DCOLITE_ENABLE_AVX2=OFF`。
 
 构建原生 Linux 桌面端：
 
 ```bash
 sudo apt install p7zip-full libgl1-mesa-dev libpng-dev libxcb-xinerama0 \
   libxkbcommon-x11-0 fonts-noto-cjk
-python3 scripts/fetch_qt.py --platform linux --destination output/sdk/qt --cache output/sdk/qt-downloads
-cmake -S . -B output/linux-desktop/build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+python3 scripts/fetch_qt.py --platform linux --destination dev/output/sdk/qt --cache dev/output/sdk/qt-downloads
+cmake -S . -B dev/output/linux-desktop/build -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_PREFIX_PATH="$PWD/output/sdk/qt/5.15.2/gcc_64" \
   -DCOLITE_BUILD_GUI=ON -DCOLITE_BUILD_TESTS=ON -DCOLITE_ENABLE_AVX2=OFF \
   -DCOLITE_ENABLE_CUDA_SIFT=OFF -DCOLITE_ENABLE_CUDA_MATCHER=OFF -DCOLITE_ENABLE_CUDA_MVS=OFF
-cmake --build output/linux-desktop/build --parallel 2
-ctest --test-dir output/linux-desktop/build --output-on-failure
-cmake --install output/linux-desktop/build --prefix "$PWD/output/linux-desktop/install"
+cmake --build dev/output/linux-desktop/build --parallel 2
+ctest --test-dir dev/output/linux-desktop/build --output-on-failure
+cmake --install dev/output/linux-desktop/build --prefix "$PWD/output/linux-desktop/install"
 ```
 
-用 `output/linux-desktop/install/bin/colite_gui` 启动。如果从 Qt SDK 直接构建且系统无法找到 Qt 动态库，启动时设置 `LD_LIBRARY_PATH` 指向该 SDK 的 `lib/`。桌面启动需要 X11 或 XWayland。仅想编译而不跑测试时可配置 `-DCOLITE_BUILD_TESTS=OFF`。
+用 `dev/output/linux-desktop/install/bin/colite_gui` 启动。如果从 Qt SDK 直接构建且系统无法找到 Qt 动态库，启动时设置 `LD_LIBRARY_PATH` 指向该 SDK 的 `lib/`。桌面启动需要 X11 或 XWayland。仅想编译而不跑测试时可配置 `-DCOLITE_BUILD_TESTS=OFF`。
 
 ## 可选算法与部署
 

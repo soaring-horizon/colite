@@ -1,0 +1,15 @@
+if(WIN32 AND NOT MSVC)
+  enable_language(RC)
+  set(COLITE_WINDOWS_MANIFEST_SOURCE "${CMAKE_CURRENT_LIST_DIR}/windows.manifest")
+  set(COLITE_WINDOWS_MANIFEST_RC "${PROJECT_BINARY_DIR}/colite_windows_manifest.rc")
+  configure_file("${CMAKE_CURRENT_LIST_DIR}/windows_manifest.rc.in"
+                 "${COLITE_WINDOWS_MANIFEST_RC}" @ONLY)
+endif()
+
+function(colite_embed_windows_manifest target)
+  if(MSVC)
+    target_sources(${target} PRIVATE "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/windows.manifest")
+  elseif(WIN32)
+    target_sources(${target} PRIVATE "${COLITE_WINDOWS_MANIFEST_RC}")
+  endif()
+endfunction()

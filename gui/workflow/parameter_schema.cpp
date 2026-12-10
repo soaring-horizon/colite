@@ -3,13 +3,16 @@
 #include <QCoreApplication>
 #include <QDir>
 #include <QProcess>
+#include <QPointer>
 #include <QJsonDocument>
 #include <QDateTime>
+#include <QTimer>
+#include <utility>
 #include <cmath>
 #include <stdexcept>
 
 namespace colite::gui {
-QJsonObject engineCapabilities() {
+void queryEngineCapabilities(QObject* owner, std::function<void(const QJsonObject&)> callback) {
   const auto path = QDir(QCoreApplication::applicationDirPath()).filePath(
 #ifdef Q_OS_WIN
       "colite.exe"
@@ -20,14 +23,35 @@ QJsonObject engineCapabilities() {
   static QString identity;
   static QJsonObject cached;
   const QFileInfo info(path);
-  const auto stamp = path + QString::number(info.size()) + QString::number(info.lastModified().toMSecsSinceEpoch());
-  if (identity == stamp) return cached;
-  identity = stamp; cached = {};
-  QProcess probe; probe.start(path, {"--capabilities"});
-  if (probe.waitForFinished(3000) && probe.exitCode() == 0)
-    cached = QJsonDocument::fromJson(probe.readAllStandardOutput()).object();
-  else { probe.kill(); probe.waitForFinished(1000); }
-  return cached;
+  const auto stamp = path + '\n' + QString::number(info.size()) +
+      '\n' + QString::number(info.lastModified().toMSecsSinceEpoch());
+  if (identity == stamp) {
+    callback(cached);
+    return;
+  }
+  auto* probe = new QProcess(QCoreApplication::instance());
+  const QPointer<QObject> target(owner);
+  const auto complete = [probe, stamp, target, callback = std::move(callback)](bool success) {
+    QObject::disconnect(probe, nullptr, probe, nullptr);
+    const auto json = success
+        ? QJsonDocument::fromJson(probe->readAllStandardOutput()) : QJsonDocument{};
+    probe->deleteLater();
+    const auto capabilities = json.object();
+    if (!capabilities.isEmpty()) {
+      identity = stamp;
+      cached = capabilities;
+    }
+    if (target) callback(capabilities);
+  };
+  QObject::connect(probe, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
+      probe, [complete](int exitCode, QProcess::ExitStatus status) {
+        complete(status == QProcess::NormalExit && exitCode == 0);
+      });
+  QObject::connect(probe, &QProcess::errorOccurred, probe, [complete](QProcess::ProcessError error) {
+    if (error == QProcess::FailedToStart) complete(false);
+  });
+  QTimer::singleShot(3000, probe, [probe] { probe->kill(); });
+  probe->start(path, {"--capabilities"});
 }
 QStringList workflowNames() {
   return {QString::fromUtf8("图像导入"), QString::fromUtf8("特征提取"), QString::fromUtf8("特征匹配"),
@@ -54,7 +78,7 @@ const QVector<ParameterSpec>& parameterSpecs() {
     };
     choice(0,"camera_model","相机模型","SIMPLE_RADIAL",{"SIMPLE_RADIAL","PINHOLE","SIMPLE_PINHOLE","RADIAL","OPENCV"},{});
     choice(0,"camera_strategy","相机分组","Auto",{"Auto","Single","Per-folder","Per-image"},{"自动","共用相机","按文件夹","每张照片独立"});
-    choice(0,"device","计算设备","auto",{"auto","cpu","cuda"},{"自动","CPU","CUDA"});
+    choice(0,"device","特征与匹配设备","auto",{"auto","cpu","cuda"},{"自动","CPU","CUDA"});
     add(0,"ImageReader.camera_params","相机内参（逗号分隔）","",K::Text,true);
     add(0,"ImageReader.default_focal_length_factor","缺少 EXIF 时的焦距系数","1.2",K::Number,true,"",0.001,100);
     add(0,"ImageReader.mask_path","逐图遮罩目录","",K::Directory,true);
@@ -123,6 +147,8 @@ const QVector<ParameterSpec>& parameterSpecs() {
     add(3,"Mapper.tri_min_angle","三角化最小角度（°）","1.5",K::Number,true,"",0,180);
     add(3,"Mapper.ba_global_max_num_iterations","全局 BA 最大迭代次数","50",K::Integer,true,"",1,100000);
     add(3,"Mapper.num_threads","线程数（-1 自动）","-1",K::Integer,true,"",-1,4096);
+    choice(4,"mvs_device","稠密计算设备","inherit",
+           {"inherit","auto","cpu","cuda"},{"跟随特征与匹配","自动","CPU","CUDA"});
     add(4,"PatchMatchStereo.max_image_size","深度图尺寸","50%",K::Integer,false,"",-1,100000);
     add(4,"PatchMatchStereo.geom_consistency","几何一致性","1",K::Boolean);
     add(4,"PatchMatchStereo.num_iterations","深度估计迭代次数","5",K::Integer,false,"",1,1000);
@@ -131,6 +157,7 @@ const QVector<ParameterSpec>& parameterSpecs() {
     add(4,"PatchMatchStereo.window_radius","匹配窗口半径","5",K::Integer,true,"",1,32);
     add(4,"PatchMatchStereo.filter_min_ncc","最小 NCC 相似度","0.1",K::Number,true,"",-1,1);
     add(4,"PatchMatchStereo.filter_min_num_consistent","最少一致源图数量","2",K::Integer,true,"",0,100000);
+    add(4,"PatchMatchStereo.filter_geom_consistency_max_cost","几何过滤最大往返误差（像素）","1",K::Number,true,"",0,10000);
     add(4,"StereoFusion.max_reproj_error","融合最大重投影误差（像素）","2",K::Number,true,"",0.001,10000);
     add(4,"StereoFusion.max_depth_error","融合最大相对深度误差","0.01",K::Number,true,"",0.000001,10);
     add(4,"StereoFusion.max_normal_error","融合最大法线夹角（°）","10",K::Number,true,"",0,180);

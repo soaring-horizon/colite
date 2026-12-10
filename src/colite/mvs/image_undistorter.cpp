@@ -74,10 +74,11 @@ Camera ComputeUndistortedCamera(const Camera& camera,
   Camera output = MakePinholeCamera(camera, 1.0);
   const CameraModelSpec& spec = GetCameraModelSpec(camera.model_id);
   if (!spec.distortion_idxs.empty()) {
-    double left_min = std::numeric_limits<double>::max();
-    double left_max = std::numeric_limits<double>::lowest();
-    double right_min = std::numeric_limits<double>::max();
-    double right_max = std::numeric_limits<double>::lowest();
+    constexpr double infinity = std::numeric_limits<double>::infinity();
+    double left_min = infinity;
+    double left_max = -infinity;
+    double right_min = infinity;
+    double right_max = -infinity;
     for (std::uint32_t y = 0; y < camera.height; ++y) {
       const auto left = UndistortPixel(
           camera, output, Eigen::Vector2d(0.5, y + 0.5));
@@ -94,10 +95,10 @@ Camera ComputeUndistortedCamera(const Camera& camera,
       }
     }
 
-    double top_min = std::numeric_limits<double>::max();
-    double top_max = std::numeric_limits<double>::lowest();
-    double bottom_min = std::numeric_limits<double>::max();
-    double bottom_max = std::numeric_limits<double>::lowest();
+    double top_min = infinity;
+    double top_max = -infinity;
+    double bottom_min = infinity;
+    double bottom_max = -infinity;
     for (std::uint32_t x = 0; x < camera.width; ++x) {
       const auto top = UndistortPixel(
           camera, output, Eigen::Vector2d(x + 0.5, 0.5));
@@ -136,19 +137,28 @@ Camera ComputeUndistortedCamera(const Camera& camera,
         std::max(cx / (cx - left_max), right_extent / (right_min - cx));
     const double crop_y =
         std::max(cy / (cy - top_max), bottom_extent / (bottom_min - cy));
-    double scale_x = 1.0 / (contain_x * options.blank_pixels +
-                            crop_x * (1.0 - options.blank_pixels));
-    double scale_y = 1.0 / (contain_y * options.blank_pixels +
-                            crop_y * (1.0 - options.blank_pixels));
-    scale_x = std::clamp(scale_x, options.min_scale, options.max_scale);
-    scale_y = std::clamp(scale_y, options.min_scale, options.max_scale);
+    const auto scaled_dimension = [&](double contain, double crop,
+                                      std::uint32_t dimension) {
+      const double blank = options.blank_pixels;
+      const double inverse_scale =
+          (blank == 0.0 ? 0.0 : contain * blank) +
+          (blank == 1.0 ? 0.0 : crop * (1.0 - blank));
+      if (std::isnan(inverse_scale) || inverse_scale <= 0.0) {
+        throw std::runtime_error("Invalid scale for undistorted boundaries.");
+      }
+      const double scale = std::clamp(1.0 / inverse_scale, options.min_scale,
+                                      options.max_scale);
+      const double size = std::max(1.0, scale * dimension);
+      if (size > std::numeric_limits<std::uint32_t>::max()) {
+        throw std::runtime_error("Undistorted camera dimensions overflow.");
+      }
+      return static_cast<std::uint32_t>(size);
+    };
 
     const std::uint32_t original_width = output.width;
     const std::uint32_t original_height = output.height;
-    output.width = static_cast<std::uint32_t>(std::max(
-        1.0, scale_x * static_cast<double>(original_width)));
-    output.height = static_cast<std::uint32_t>(std::max(
-        1.0, scale_y * static_cast<double>(original_height)));
+    output.width = scaled_dimension(contain_x, crop_x, original_width);
+    output.height = scaled_dimension(contain_y, crop_y, original_height);
     output.params[2] *= static_cast<double>(output.width) / original_width;
     output.params[3] *= static_cast<double>(output.height) / original_height;
   }

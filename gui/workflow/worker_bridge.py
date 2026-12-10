@@ -29,14 +29,25 @@ def main():
 
     signal.signal(signal.SIGTERM, request_abort)
     signal.signal(signal.SIGINT, request_abort)
-    child = subprocess.Popen(command, stdin=subprocess.DEVNULL, start_new_session=True)
+    env = dict(os.environ, COLITE_PROGRESS="1")
+    child = subprocess.Popen(
+        command, stdin=subprocess.DEVNULL, start_new_session=True, env=env)
+    heartbeat_timeout = 8.0
+    last_control_read = time.monotonic()
     try:
         while child.poll() is None:
             try:
-                stale = time.time() - control.stat().st_mtime > 8
-                aborted |= stale or control.read_text(encoding="utf-8") == "abort"
+                control_state = control.read_text(encoding="utf-8")
+                if control_state == "abort":
+                    aborted = True
+                elif control_state == "alive":
+                    age = max(0.0, time.time() - control.stat().st_mtime)
+                    last_control_read = time.monotonic() - age
             except OSError:
-                aborted = True
+                # The desktop atomically replaces the file. DrvFS may briefly
+                # fail to open it during a heartbeat.
+                pass
+            aborted |= time.monotonic() - last_control_read >= heartbeat_timeout
             if aborted:
                 break
             time.sleep(0.1)

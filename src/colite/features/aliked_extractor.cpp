@@ -1,8 +1,10 @@
 #include "colite/features/aliked_extractor.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <vector>
@@ -23,7 +25,8 @@ void ValidateAlikedOptions(const AlikedExtractionOptions& options) {
   if (!IsAlikedFeature(options.extractor_type)) {
     throw std::invalid_argument("ALIKED extractor type must be N16Rot or N32");
   }
-  if (options.max_num_features <= 0 || options.min_score < 0.0F ||
+  if (options.max_num_features <= 0 || !std::isfinite(options.min_score) ||
+      options.min_score < 0.0F ||
       options.min_score > 1.0F || options.num_threads == 0 ||
       options.max_image_size < 0) {
     throw std::invalid_argument("Invalid ALIKED extraction options");
@@ -121,8 +124,13 @@ AlikedImageTensor PrepareAlikedImageTensor(const cv::Mat& image,
   if (max_image_size > 0 && longest_edge > max_image_size) {
     const double scale = static_cast<double>(max_image_size) /
                          static_cast<double>(longest_edge);
-    cv::resize(bgr, inference_image, cv::Size(), scale, scale,
-               cv::INTER_AREA);
+    const cv::Size size(std::max(1, cvRound(bgr.cols * scale)),
+                        std::max(1, cvRound(bgr.rows * scale)));
+    cv::resize(bgr, inference_image, size, 0.0, 0.0, cv::INTER_AREA);
+  }
+  if (std::max(inference_image.cols, inference_image.rows) >
+      std::numeric_limits<int>::max() - (kAlikedInputDivisor - 1)) {
+    throw std::length_error("ALIKED image padding exceeds the supported dimensions");
   }
   tensor.inference_width = inference_image.cols;
   tensor.inference_height = inference_image.rows;
@@ -136,6 +144,9 @@ AlikedImageTensor PrepareAlikedImageTensor(const cv::Mat& image,
       kAlikedInputDivisor;
   const std::size_t plane = static_cast<std::size_t>(tensor.padded_width) *
                             static_cast<std::size_t>(tensor.padded_height);
+  if (plane > tensor.data.max_size() / 3) {
+    throw std::length_error("ALIKED image tensor exceeds the supported dimensions");
+  }
   tensor.data.resize(3 * plane);
   constexpr float kInv255 = 1.0F / 255.0F;
   for (int y = 0; y < tensor.padded_height; ++y) {
@@ -205,6 +216,8 @@ FeatureSet ExtractAlikedFeatures(const cv::Mat& image,
       keypoint_shape[2] != 2 || descriptor_shape.size() != 3 ||
       descriptor_shape[0] != 1 ||
       descriptor_shape[1] != keypoint_shape[1] || descriptor_shape[2] <= 0 ||
+      keypoint_shape[1] > std::numeric_limits<int>::max() ||
+      descriptor_shape[2] > std::numeric_limits<int>::max() ||
       score_shape != std::vector<std::int64_t>({1, keypoint_shape[1]})) {
     throw std::runtime_error("Invalid ALIKED output tensor shapes");
   }
@@ -227,8 +240,9 @@ FeatureSet ExtractAlikedFeatures(const cv::Mat& image,
   result.descriptor_metric = DescriptorMetric::kCosine;
   result.descriptor_normalization = DescriptorNormalization::kL2;
   for (int idx = 0; idx < num_keypoints; ++idx) {
-    const float x = (keypoint_data[2 * idx] + 1.0F) * scale_x + 0.5F;
-    const float y = (keypoint_data[2 * idx + 1] + 1.0F) * scale_y + 0.5F;
+    const auto offset = static_cast<std::size_t>(idx) * 2;
+    const float x = (keypoint_data[offset] + 1.0F) * scale_x + 0.5F;
+    const float y = (keypoint_data[offset + 1] + 1.0F) * scale_y + 0.5F;
     if (x >= 0.0F && x < image_tensor.inference_width && y >= 0.0F &&
         y < image_tensor.inference_height) {
       result.keypoints.push_back({x * source_scale_x, y * source_scale_y,
@@ -241,7 +255,7 @@ FeatureSet ExtractAlikedFeatures(const cv::Mat& image,
                             descriptor_dim);
   for (std::size_t row = 0; row < valid_indices.size(); ++row) {
     std::memcpy(result.descriptors.row(static_cast<Eigen::Index>(row)).data(),
-                descriptor_data + valid_indices[row] * descriptor_dim,
+                descriptor_data + static_cast<std::size_t>(valid_indices[row]) * descriptor_dim,
                 static_cast<std::size_t>(descriptor_dim) * sizeof(float));
   }
   return result;

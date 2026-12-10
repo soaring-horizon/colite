@@ -1,5 +1,6 @@
 #pragma once
 
+#include <stdexcept>
 #include <vector>
 
 #include <ceres/problem.h>
@@ -26,11 +27,27 @@ inline void AddEigenQuaternionParameterBlock(ceres::Problem* problem,
 #endif
 }
 
+inline void ValidateConstantIndices(
+    int size, const std::vector<int>& indices) {
+  if (size <= 0) {
+    throw std::invalid_argument("Ceres parameter block size must be positive");
+  }
+  if (indices.empty()) return;
+  std::vector<bool> fixed(size);
+  for (const int index : indices) {
+    if (index < 0 || index >= size || fixed[index]) {
+      throw std::invalid_argument("Invalid or duplicate fixed parameter index");
+    }
+    fixed[index] = true;
+  }
+}
+
 inline void SetSubsetParameterization(
     ceres::Problem* problem,
     double* values,
     int size,
     const std::vector<int>& constant_indices) {
+  ValidateConstantIndices(size, constant_indices);
 #if CERES_VERSION_MAJOR > 2 || \
     (CERES_VERSION_MAJOR == 2 && CERES_VERSION_MINOR >= 1)
   problem->SetManifold(
@@ -44,6 +61,7 @@ inline void SetSubsetParameterization(
 inline void AddRigidPoseParameterBlock(
     ceres::Problem* problem, double* values, bool constant_rotation,
     const std::vector<int>& constant_translation) {
+  ValidateConstantIndices(3, constant_translation);
   if (constant_rotation) {
     std::vector<int> constant_indices{0, 1, 2, 3};
     for (const int index : constant_translation) {

@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <map>
 #include <memory>
+#include <vector>
 
 #include "colite/core/camera.h"
 #include "colite/core/match_graph.h"
@@ -40,11 +41,14 @@ struct WeakPairRematchingSummary {
 
 // Reuse the verified geometry for guided descriptor re-search. An optional
 // complete cache must use relaxed_matching.backend; with it, graph features
-// may contain keypoints only. Only pairs with a clear inlier gain are updated.
+// may contain keypoints only. Provide the workspace image order when a
+// neighborhood window applies; otherwise the graph's image ID order is used.
+// Only pairs with a clear inlier gain are updated.
 WeakPairRematchingSummary RematchWeakImagePairs(
     const std::map<ImageId, Camera>& cameras_by_image,
     const WeakPairRematchingOptions& options,
     MatchGraph* graph,
-    const PreparedFeatureMatcherCache* prepared_cache = nullptr);
+    const PreparedFeatureMatcherCache* prepared_cache = nullptr,
+    const std::vector<ImageId>& image_ids = {});
 
 }  // namespace colite

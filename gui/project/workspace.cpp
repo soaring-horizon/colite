@@ -1,10 +1,13 @@
 #include "workspace.h"
 
+#include "colite/io/ply_texture_path.h"
+
 #include <QDataStream>
 #include <QDateTime>
 #include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
+#include <QImageReader>
 #include <QQuaternion>
 #include <QRegularExpression>
 #include <QSet>
@@ -52,7 +55,45 @@ quint64 key(quint32 a, quint32 b) { return (quint64(a) << 32) | b; }
 void streamOk(const QDataStream& s) {
   if (s.status() != QDataStream::Ok) fail("Truncated binary data");
 }
+bool photoSwapsDimensions(QImageReader& reader) {
+  // The engine applies EXIF orientation to original JPEG photos.
+  const bool jpeg = reader.format() == "jpeg";
+  reader.setAutoTransform(jpeg);
+  return jpeg &&
+      (reader.transformation() & QImageIOHandler::TransformationRotate90);
+}
 }  // namespace
+QString plyTextureFromComment(const QString& ply, const QByteArray& headerLine) {
+  constexpr int prefixLength = sizeof(kPlyTextureComment) - 1;
+  const auto line = headerLine.trimmed();
+  if (line == "comment TextureFile") fail("Missing PLY texture name");
+  if (!line.startsWith(kPlyTextureComment)) return {};
+  const auto name = line.mid(prefixLength).trimmed();
+  if (QString::fromUtf8(name).toUtf8() != name) fail("Invalid UTF-8 PLY texture name");
+  const auto texture = ResolvePlyTexturePath(std::filesystem::u8path(ply.toUtf8().constData()),
+                                             name.toStdString());
+  return QString::fromUtf8(texture.generic_u8string().c_str());
+}
+QSize photoSize(const QString& path) {
+  QImageReader reader(path);
+  const auto rawSize = reader.size();
+  return photoSwapsDimensions(reader) ? rawSize.transposed() : rawSize;
+}
+QImage readPhoto(const QString& path, const QSize& maxSize,
+                 QSize* sourceSize, QString* error) {
+  QImageReader reader(path);
+  const QSize rawSize = reader.size();
+  const bool swapsDimensions = photoSwapsDimensions(reader);
+  const QSize orientedSize = swapsDimensions ? rawSize.transposed() : rawSize;
+  if (orientedSize.width() > maxSize.width() || orientedSize.height() > maxSize.height()) {
+    const QSize scaled = orientedSize.scaled(maxSize, Qt::KeepAspectRatio);
+    reader.setScaledSize(swapsDimensions ? scaled.transposed() : scaled);
+  }
+  QImage image = reader.read();
+  if (sourceSize) *sourceSize = orientedSize.isValid() ? orientedSize : image.size();
+  if (image.isNull() && error) *error = reader.errorString();
+  return image;
+}
 Workspace Workspace::read(const Project& project) {
   Workspace w;
   w.root = project.workspace;
@@ -349,14 +390,14 @@ static SceneData readSceneImpl(const QString& path, const SceneProgress& progres
     QString element;
     bool ended = false;
     auto headerLine = [&]() {
-      const auto line = QString::fromLatin1(file.readLine(16384)).trimmed();
+      const auto line = file.readLine(16384);
       if (line.size() >= 16383) fail("PLY header line too long");
       return line;
     };
-    if (headerLine() != "ply") fail("Expected PLY file");
+    if (headerLine().trimmed() != "ply") fail("Expected PLY file");
     for (int n = 0; n < 10000 && !file.atEnd(); ++n) {
       const auto line = headerLine();
-      const auto row = fields(line);
+      const auto row = fields(QString::fromLatin1(line));
       if (row.isEmpty()) continue;
       if (row[0] == "end_header") {
         ended = true;
@@ -379,8 +420,13 @@ static SceneData readSceneImpl(const QString& path, const SceneProgress& progres
         } else if (element == "face")
           faceProperties.push_back(row.mid(1));
       }
-      if (line.startsWith("comment TextureFile "))
-        data.texture = QFileInfo(path).dir().filePath(line.mid(20));
+      if (row[0] == "comment") {
+        const auto texture = plyTextureFromComment(path, line);
+        if (!texture.isEmpty()) {
+          if (!data.texture.isEmpty()) fail("Duplicate PLY texture reference");
+          data.texture = texture;
+        }
+      }
     }
     if (!ended || !(format == "ascii" || format == "binary_little_endian"))
       fail("Unsupported PLY format");

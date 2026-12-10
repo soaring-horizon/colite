@@ -10,7 +10,7 @@
 namespace colite {
 namespace {
 
-constexpr double kMinTriangulationSingularGap = 1e-12;
+constexpr double kMinRelativeTriangulationSingularGap = 1e-12;
 constexpr double kRadiansToDegrees = 180.0 / 3.14159265358979323846;
 
 Eigen::Matrix<double, 3, 4> ProjectionMatrixFromPose(
@@ -124,24 +124,30 @@ std::optional<Eigen::Vector3d> TriangulatePointFromNormalized(
     const Eigen::Vector2d& x1,
     const Eigen::Matrix<double, 3, 4>& p2,
     const Eigen::Vector2d& x2) {
-
+  if (!p1.allFinite() || !p2.allFinite() || !x1.allFinite() || !x2.allFinite()) {
+    return std::nullopt;
+  }
   Eigen::Matrix4d a;
   a.row(0) = x1.x() * p1.row(2) - p1.row(0);
   a.row(1) = x1.y() * p1.row(2) - p1.row(1);
   a.row(2) = x2.x() * p2.row(2) - p2.row(0);
   a.row(3) = x2.y() * p2.row(2) - p2.row(1);
 
+  if (!a.allFinite()) return std::nullopt;
   const Eigen::JacobiSVD<Eigen::Matrix4d> svd(a, Eigen::ComputeFullV);
   const auto singular_values = svd.singularValues();
-  if (singular_values(2) - singular_values(3) < kMinTriangulationSingularGap) {
+  if (svd.info() != Eigen::Success || !singular_values.allFinite() ||
+      singular_values(2) - singular_values(3) <=
+          kMinRelativeTriangulationSingularGap * singular_values(0)) {
     return std::nullopt;
   }
 
   const Eigen::Vector4d homogeneous = svd.matrixV().col(3);
-  if (std::abs(homogeneous.w()) < 1e-12) {
+  if (!homogeneous.allFinite() || std::abs(homogeneous.w()) < 1e-12) {
     return std::nullopt;
   }
-  return homogeneous.hnormalized();
+  const Eigen::Vector3d result = homogeneous.hnormalized();
+  return result.allFinite() ? std::optional<Eigen::Vector3d>(result) : std::nullopt;
 }
 
 double TriangulationAngleDegrees(const Pose3& cam1_from_world,

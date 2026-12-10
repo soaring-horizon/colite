@@ -133,6 +133,11 @@ def main():
         if not is_elf(binary):
             continue
         script = '#!/bin/sh\nset -eu\nAPPDIR=$(CDPATH= cd -- "$(dirname -- "$(readlink -f -- "$0")")/.." && pwd)\n'
+        if binary.name == "colite_gui":
+            script += 'export COLITE_GUI_PACKAGED=1\n'
+            for name in ("LD_LIBRARY_PATH", "QT_PLUGIN_PATH",
+                         "QT_QPA_PLATFORM_PLUGIN_PATH", "QT_QPA_PLATFORM"):
+                script += f'export COLITE_PARENT_{name}="${{{name}-}}"\n'
         script += 'export LD_LIBRARY_PATH="$APPDIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"\n'
         if binary.name == "colite_gui":
             script += 'export QT_PLUGIN_PATH="$APPDIR/plugins"\nexport QT_QPA_PLATFORM_PLUGIN_PATH="$APPDIR/plugins/platforms"\nexport QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-xcb}"\n'

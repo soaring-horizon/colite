@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <vector>
 
 #include "colite/core/camera.h"
@@ -19,6 +20,9 @@ struct TwoViewGeometryOptions {
   double confidence = 0.999;
   // RANSAC prior for the trial budget, not an acceptance threshold.
   double min_inlier_ratio = 0.25;
+  // Minimum support of the selected model among the matches it was fit to.
+  // Zero keeps acceptance based on the absolute inlier count.
+  double min_verified_inlier_ratio = 0.0;
   int random_seed = -1;
 
   // 内部 RANSAC 最大迭代次数。
@@ -67,6 +71,15 @@ TwoViewGeometry EstimateCalibratedTwoViewGeometry(
     const Camera& camera2, const FeatureSet& features2,
     const std::vector<FeatureMatch>& matches,
     const TwoViewGeometryOptions& options = {});
+
+// Accept a re-search under the already verified E/F/H model only if its
+// filtered support improves without lowering the inlier fraction.
+bool TryUpdateGuidedMatches(
+    const Camera& camera1, const FeatureSet& features1,
+    const Camera& camera2, const FeatureSet& features2,
+    const TwoViewGeometryOptions& options, std::size_t old_raw_match_count,
+    std::size_t min_inlier_gain, std::vector<FeatureMatch> guided_matches,
+    TwoViewGeometry* geometry);
 
 bool EstimateTwoViewGeometryPose(
     const Camera& camera1, const FeatureSet& features1,

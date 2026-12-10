@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <fstream>
 #include <iomanip>
+#include <locale>
 #include <sstream>
 #include <stdexcept>
 #include <system_error>
@@ -23,6 +24,7 @@ void HashBytes(std::uint64_t* hash, const std::string& value) {
 
 std::string Hex(std::uint64_t value) {
   std::ostringstream stream;
+  stream.imbue(std::locale::classic());
   stream << std::hex << std::setfill('0') << std::setw(16) << value;
   return stream.str();
 }
@@ -41,7 +43,7 @@ std::string FingerprintPaths(
     }
     std::sort(paths.begin(), paths.end());
     for (const auto& path : paths) {
-      HashBytes(&hash, path.lexically_normal().generic_string());
+      HashBytes(&hash, path.lexically_normal().generic_u8string());
       if (std::filesystem::is_regular_file(path, error)) {
         HashBytes(&hash, std::to_string(std::filesystem::file_size(path, error)));
         HashBytes(&hash, std::to_string(
@@ -60,10 +62,17 @@ std::string FingerprintArguments(const std::vector<std::string>& arguments) {
 }
 
 std::string JsonEscape(const std::string& value) {
+  constexpr char kHexDigits[] = "0123456789abcdef";
   std::string escaped;
-  for (const char c : value) {
-    if (c == '\\' || c == '"') escaped.push_back('\\');
-    escaped.push_back(c);
+  for (const unsigned char ch : value) {
+    if (ch < 32) {
+      escaped += "\\u00";
+      escaped.push_back(kHexDigits[ch >> 4]);
+      escaped.push_back(kHexDigits[ch & 15]);
+    } else {
+      if (ch == '\\' || ch == '"') escaped.push_back('\\');
+      escaped.push_back(static_cast<char>(ch));
+    }
   }
   return escaped;
 }
@@ -104,8 +113,10 @@ void WriteManifest(const StageSpec& spec, const std::string& status,
   const auto path = spec.output_root / ".colite" / "stages" /
                     (spec.name + ".json");
   std::filesystem::create_directories(path.parent_path());
-  const std::filesystem::path temporary = path.string() + ".tmp";
+  auto temporary = path;
+  temporary += ".tmp";
   std::ofstream file(temporary);
+  file.imbue(std::locale::classic());
   file << "{\n"
        << "  \"schema_version\": 2,\n"
        << "  \"stage\": \"" << JsonEscape(spec.name) << "\",\n"
@@ -120,20 +131,19 @@ void WriteManifest(const StageSpec& spec, const std::string& status,
        << elapsed_seconds << ",\n  \"outputs\": [";
   for (std::size_t i = 0; i < spec.outputs.size(); ++i) {
     if (i) file << ", ";
-    file << "\"" << JsonEscape(spec.outputs[i].generic_string()) << "\"";
+    file << "\"" << JsonEscape(spec.outputs[i].generic_u8string()) << "\"";
   }
   file << "]\n}\n";
   file.close();
-  if (!file) {
-    throw std::runtime_error("Failed to write stage manifest: " + path.string());
-  }
-  // Publish only a complete manifest. Windows needs an explicit replacement
-  // when rename cannot overwrite the old file; an absent manifest is safe.
-  std::error_code error;
-  std::filesystem::rename(temporary, path, error);
-  if (error) {
-    std::filesystem::remove(path);
+  try {
+    if (!file) {
+      throw std::runtime_error("Failed to write stage manifest: " + path.u8string());
+    }
     std::filesystem::rename(temporary, path);
+  } catch (...) {
+    std::error_code ignored;
+    std::filesystem::remove(temporary, ignored);
+    throw;
   }
 }
 
@@ -151,10 +161,15 @@ int RunStage(const StageSpec& spec, const StageOptions& options,
              const std::function<int()>& runner, std::ostream& out,
              std::ostream& err) {
   LOG(INFO) << "Stage " << spec.name << ": output="
-            << spec.output_root.string() << " resume="
+            << spec.output_root.u8string() << " resume="
             << (options.resume ? 1 : 0) << " force="
             << (options.force ? 1 : 0) << " dry_run="
             << (options.dry_run ? 1 : 0);
+  if (options.dry_run) {
+    out << "PLAN " << spec.name << "\n";
+    LOG(INFO) << "Stage " << spec.name << " planned only";
+    return 0;
+  }
   const std::string input_fingerprint = FingerprintPaths(spec.inputs);
   const std::string options_fingerprint = FingerprintArguments(spec.arguments);
   const auto manifest = spec.output_root / ".colite" / "stages" /
@@ -169,13 +184,17 @@ int RunStage(const StageSpec& spec, const StageOptions& options,
     LOG(INFO) << "Stage " << spec.name << " skipped: cache current";
     return 0;
   }
-  if (options.dry_run) {
-    out << "PLAN " << spec.name << "\n";
-    LOG(INFO) << "Stage " << spec.name << " planned only";
-    return 0;
-  }
   out << "RUN " << spec.name << "\n";
   const auto begin = std::chrono::steady_clock::now();
+  const auto write_failed_manifest = [&](double elapsed) {
+    try {
+      WriteManifest(spec, "failed", input_fingerprint, options_fingerprint, elapsed);
+    } catch (const std::exception& error) {
+      LOG(WARNING) << "Failed to record stage " << spec.name << ": " << error.what();
+    } catch (...) {
+      LOG(WARNING) << "Failed to record stage " << spec.name;
+    }
+  };
   try {
     int result = runner();
     if (result == 0 && !OutputsExist(spec)) {
@@ -185,8 +204,11 @@ int RunStage(const StageSpec& spec, const StageOptions& options,
     const double elapsed = std::chrono::duration<double>(
                                std::chrono::steady_clock::now() - begin)
                                .count();
-    WriteManifest(spec, result == 0 ? "complete" : "failed",
-                  input_fingerprint, options_fingerprint, elapsed);
+    if (result == 0) {
+      WriteManifest(spec, "complete", input_fingerprint, options_fingerprint, elapsed);
+    } else {
+      write_failed_manifest(elapsed);
+    }
     LOG(INFO) << "Stage " << spec.name << " complete: exit_code=" << result
               << " elapsed_seconds=" << elapsed;
     if (result != 0) err << "Stage failed: " << spec.name << "\n";
@@ -195,8 +217,7 @@ int RunStage(const StageSpec& spec, const StageOptions& options,
     const double elapsed = std::chrono::duration<double>(
                                std::chrono::steady_clock::now() - begin)
                                .count();
-    WriteManifest(spec, "failed", input_fingerprint, options_fingerprint,
-                  elapsed);
+    write_failed_manifest(elapsed);
     LOG(ERROR) << "Stage " << spec.name
                << " failed with exception after " << elapsed << " seconds";
     throw;

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <queue>
 #include <stdexcept>
 #include <unordered_map>
@@ -18,11 +19,15 @@ double QuaternionAngleDeg(const Eigen::Quaterniond& quaternion) {
 
 Eigen::Quaterniond WeightedQuaternionMean(
     const std::vector<std::pair<Eigen::Quaterniond, double>>& samples) {
+  const double max_weight = std::max_element(
+      samples.begin(), samples.end(), [](const auto& lhs, const auto& rhs) {
+        return lhs.second < rhs.second;
+      })->second;
   Eigen::Matrix4d accumulator = Eigen::Matrix4d::Zero();
   for (const auto& [sample, weight] : samples) {
     const Eigen::Quaterniond q = sample.normalized();
     const Eigen::Vector4d v(q.w(), q.x(), q.y(), q.z());
-    accumulator.noalias() += std::max(0.0, weight) * v * v.transpose();
+    accumulator.noalias() += (weight / max_weight) * v * v.transpose();
   }
   Eigen::SelfAdjointEigenSolver<Eigen::Matrix4d> solver(accumulator);
   const Eigen::Vector4d v = solver.eigenvectors().col(3);
@@ -51,16 +56,24 @@ RotationAveragingSummary EstimateGlobalRotations(
     throw std::invalid_argument("Invalid rotation averaging thresholds");
   }
 
+  const double threshold = options.max_relative_rotation_error_deg;
+  constexpr double kDegreesPerHalfRadian = 360.0 / 3.14159265358979323846;
+  const double inlier_half_cosine = std::cos(std::min(180.0, threshold) /
+                                            kDegreesPerHalfRadian);
+  std::vector<std::pair<Eigen::Quaterniond, double>> candidates;
   std::unordered_map<ImageId, std::vector<std::size_t>> adjacency;
   std::vector<bool> active(constraints.size(), false);
+  std::vector<Eigen::Quaterniond> relatives(constraints.size(), Eigen::Quaterniond::Identity());
   for (std::size_t edge_idx = 0; edge_idx < constraints.size(); ++edge_idx) {
     const auto& edge = constraints[edge_idx];
     if (edge.image_id1 == edge.image_id2 ||
         !edge.cam2_from_cam1.q_cw.coeffs().allFinite() ||
-        edge.cam2_from_cam1.q_cw.norm() <= 1e-12 ||
         !std::isfinite(edge.weight) || edge.weight <= 0.0) {
       continue;
     }
+    const double norm = edge.cam2_from_cam1.q_cw.coeffs().stableNorm();
+    if (!std::isfinite(norm) || norm <= 1e-12) continue;
+    relatives[edge_idx].coeffs() = edge.cam2_from_cam1.q_cw.coeffs() / norm;
     active[edge_idx] = true;
     adjacency[constraints[edge_idx].image_id1].push_back(edge_idx);
     adjacency[constraints[edge_idx].image_id2].push_back(edge_idx);
@@ -68,9 +81,8 @@ RotationAveragingSummary EstimateGlobalRotations(
   if (adjacency.count(anchor_image_id) == 0) {
     return summary;
   }
-  // Refit after each rejection. Remove the largest residual first: dropping
-  // every over-threshold edge at once can also delete good edges biased by a
-  // single bad constraint.
+  // Refit after rejection. Use low-residual paths to distinguish batches of
+  // clear outliers from edges whose removal could disconnect the solution.
   for (std::size_t pass = 0; pass <= options.max_num_iterations; ++pass) {
     rotations->clear();
     rotations->emplace(anchor_image_id, Eigen::Quaterniond::Identity());
@@ -87,7 +99,7 @@ RotationAveragingSummary EstimateGlobalRotations(
         if (rotations->count(next) > 0) {
           continue;
         }
-        const Eigen::Quaterniond relative = edge.cam2_from_cam1.q_cw.normalized();
+        const Eigen::Quaterniond& relative = relatives[edge_idx];
         rotations->emplace(
             next, (forward ? relative * rotations->at(current)
                            : relative.conjugate() * rotations->at(current))
@@ -104,37 +116,41 @@ RotationAveragingSummary EstimateGlobalRotations(
     }
     for (std::size_t iteration = 0; iteration < options.max_num_iterations;
          ++iteration) {
-      std::map<ImageId, Eigen::Quaterniond> updated = *rotations;
       double max_update = 0.0;
-      for (const auto& [image_id, rotation] : *rotations) {
+      // Updating in image order damps alternating updates across near-
+      // bipartite view graphs while leaving the anchor fixed.
+      for (auto& [image_id, rotation] : *rotations) {
         if (image_id == anchor_image_id) {
           continue;
         }
-        std::vector<std::pair<Eigen::Quaterniond, double>> candidates;
+        candidates.clear();
+        candidates.reserve(adjacency.at(image_id).size());
         for (const std::size_t edge_idx : adjacency.at(image_id)) {
           if (!active[edge_idx]) {
             continue;
           }
           const RelativePoseConstraint& edge = constraints[edge_idx];
-          const Eigen::Quaterniond relative =
-              edge.cam2_from_cam1.q_cw.normalized();
-          if (edge.image_id2 == image_id) {
-            candidates.emplace_back(relative * rotations->at(edge.image_id1),
-                                    edge.weight);
-          } else {
-            candidates.emplace_back(relative.conjugate() *
-                                        rotations->at(edge.image_id2),
-                                    edge.weight);
-          }
+          const Eigen::Quaterniond& relative = relatives[edge_idx];
+          const Eigen::Quaterniond candidate =
+              edge.image_id2 == image_id
+                  ? relative * rotations->at(edge.image_id1)
+                  : relative.conjugate() * rotations->at(edge.image_id2);
+          const double half_cosine = std::min(1.0, std::abs(candidate.dot(rotation)));
+          const double ratio =
+              half_cosine < inlier_half_cosine
+                  ? threshold / (std::acos(half_cosine) * kDegreesPerHalfRadian)
+                  : 1.0;
+          const double weight = std::max(
+              std::numeric_limits<double>::denorm_min(), edge.weight * ratio * ratio);
+          candidates.emplace_back(candidate, weight);
         }
         if (!candidates.empty()) {
-          updated[image_id] = WeightedQuaternionMean(candidates);
-          max_update = std::max(
-              max_update,
-              QuaternionAngleDeg(updated[image_id] * rotation.conjugate()));
+          const Eigen::Quaterniond updated = WeightedQuaternionMean(candidates);
+          max_update = std::max(max_update,
+                                QuaternionAngleDeg(updated * rotation.conjugate()));
+          rotation = updated;
         }
       }
-      *rotations = std::move(updated);
       ++summary.num_iterations;
       summary.max_update_deg = max_update;
       if (max_update <= options.convergence_threshold_deg) {
@@ -143,7 +159,9 @@ RotationAveragingSummary EstimateGlobalRotations(
     }
 
     std::vector<double> residuals;
-    double worst_residual = options.max_relative_rotation_error_deg;
+    std::vector<double> residual_by_edge(constraints.size(),
+                                         std::numeric_limits<double>::infinity());
+    double worst_residual = threshold;
     std::size_t worst_edge_idx = constraints.size();
     summary.used_constraint_indices.clear();
     for (std::size_t edge_idx = 0; edge_idx < constraints.size(); ++edge_idx) {
@@ -155,7 +173,8 @@ RotationAveragingSummary EstimateGlobalRotations(
           rotations->at(edge.image_id2) *
           rotations->at(edge.image_id1).conjugate();
       const double residual = QuaternionAngleDeg(
-          predicted * edge.cam2_from_cam1.q_cw.normalized().conjugate());
+          predicted * relatives[edge_idx].conjugate());
+      residual_by_edge[edge_idx] = residual;
       if (residual > worst_residual) {
         worst_residual = residual;
         worst_edge_idx = edge_idx;
@@ -164,7 +183,32 @@ RotationAveragingSummary EstimateGlobalRotations(
       summary.used_constraint_indices.push_back(edge_idx);
     }
     if (worst_edge_idx != constraints.size()) {
-      active[worst_edge_idx] = false;
+      std::unordered_map<ImageId, ImageId> reliable_components;
+      reliable_components.reserve(rotations->size());
+      for (const auto& [image_id, rotation] : *rotations) {
+        if (!reliable_components.emplace(image_id, image_id).second) continue;
+        queue.push(image_id);
+        while (!queue.empty()) {
+          const ImageId current = queue.front();
+          queue.pop();
+          for (const std::size_t idx : adjacency.at(current)) {
+            if (residual_by_edge[idx] > threshold) continue;
+            const auto& edge = constraints[idx];
+            const ImageId next = edge.image_id1 == current ? edge.image_id2 : edge.image_id1;
+            if (reliable_components.emplace(next, image_id).second) queue.push(next);
+          }
+        }
+      }
+      bool removed_batch = false;
+      for (const std::size_t idx : summary.used_constraint_indices) {
+        const auto& edge = constraints[idx];
+        if (residual_by_edge[idx] > 2.0 * threshold &&
+            reliable_components.at(edge.image_id1) == reliable_components.at(edge.image_id2)) {
+          active[idx] = false;
+          removed_batch = true;
+        }
+      }
+      if (!removed_batch) active[worst_edge_idx] = false;
       continue;
     }
     if (!residuals.empty()) {

@@ -36,6 +36,42 @@ CAMERA_MODELS = {
     10: "THIN_PRISM_FISHEYE",
     11: "RAD_TAN_THIN_PRISM_FISHEYE",
 }
+PARAM_COUNTS = (3, 4, 4, 5, 8, 8, 12, 5, 4, 5, 12, 16)
+
+
+def checked_camera(row):
+    camera_id, model, width, height, blob, prior = row
+    if type(model) is not int or model not in CAMERA_MODELS:
+        raise ValueError(f"Unsupported COLMAP camera model id: {model}")
+    if (type(camera_id) is not int or not 0 <= camera_id < 2**32 - 1 or
+            type(width) is not int or type(height) is not int or
+            not 0 < width < 2**31 or not 0 < height < 2**31 or
+            type(prior) is not int or prior not in (0, 1)):
+        raise ValueError(f"Invalid COLMAP camera metadata for camera {camera_id}")
+    if not isinstance(blob, bytes) or len(blob) != PARAM_COUNTS[model] * 8:
+        raise ValueError(f"Invalid camera parameter blob for camera {camera_id}")
+    params = np.frombuffer(blob, dtype="<f8")
+    if not np.isfinite(params).all():
+        raise ValueError(f"Non-finite camera parameters for camera {camera_id}")
+    return model, params
+
+
+def has_control_characters(text):
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in text)
+
+
+def image_location(root, name):
+    if (not isinstance(name, str) or not name or ":" in name or
+            has_control_characters(name)):
+        raise ValueError("Invalid COLMAP image name")
+    portable_name = name.replace("\\", "/")
+    relative = Path(portable_name)
+    if portable_name.startswith("/") or ".." in relative.parts or not relative.name:
+        raise ValueError("Invalid COLMAP image name")
+    path = (root / relative).resolve()
+    if path == root or not path.is_relative_to(root) or has_control_characters(path.as_posix()):
+        raise ValueError("COLMAP image must resolve inside the image directory")
+    return path
 
 # Exchange metadata only: incremental mapping does not consume gravity priors.
 # Keep original NaN payloads/NULLs rather than round-tripping through decimal text.
@@ -353,9 +389,24 @@ def _import_database_snapshot(args, connection):
     images = list(connection.execute(
         "SELECT image_id, name, camera_id FROM images ORDER BY image_id"
     ))
-    camera_values = {camera_id: (model, np.frombuffer(params_blob, dtype="<f8"))
-                     for camera_id, model, _, _, params_blob, _ in cameras}
-    image_cameras = {image_id: camera_id for image_id, _, camera_id in images}
+    camera_values = {}
+    for row in cameras:
+        camera = checked_camera(row)
+        if row[0] in camera_values:
+            raise ValueError(f"Duplicate COLMAP camera ID: {row[0]}")
+        camera_values[row[0]] = camera
+    image_cameras, image_paths, image_names = {}, {}, set()
+    image_root = args.image_path.resolve()
+    for image_id, name, camera_id in images:
+        if (type(image_id) is not int or not 0 <= image_id < MAX_IMAGE_ID or
+                image_id in image_cameras or type(camera_id) is not int or
+                camera_id not in camera_values):
+            raise ValueError(f"Invalid image ID or camera reference for image {image_id}")
+        image_paths[image_id] = image_location(image_root, name)
+        if name in image_names:
+            raise ValueError(f"Duplicate COLMAP image name: {name}")
+        image_names.add(name)
+        image_cameras[image_id] = camera_id
     pose_priors = database_pose_priors(connection, tables, image_cameras)
 
     keypoints_by_image = {
@@ -394,10 +445,8 @@ def _import_database_snapshot(args, connection):
 
     with (args.workspace / "cameras.txt").open("w", encoding="utf-8") as stream:
         stream.write("# CAMERA_ID MODEL WIDTH HEIGHT PARAMS[] PRIOR_FOCAL\n")
-        for camera_id, model, width, height, params_blob, prior in cameras:
-            if model not in CAMERA_MODELS:
-                raise ValueError(f"Unsupported COLMAP camera model id: {model}")
-            params = np.frombuffer(params_blob, dtype="<f8")
+        for camera_id, model, width, height, _, prior in cameras:
+            _, params = camera_values[camera_id]
             values = " ".join(format(float(value), ".17g") for value in params)
             stream.write(
                 f"{camera_id} {CAMERA_MODELS[model]} {width} {height} "
@@ -409,7 +458,7 @@ def _import_database_snapshot(args, connection):
         for image_id, name, camera_id in images:
             stream.write(
                 f"{image_id}\t{camera_id}\t{name}\t"
-                f"{(args.image_path / name).as_posix()}\n"
+                f"{image_paths[image_id].as_posix()}\n"
             )
 
     for image_id, _, _ in images:
@@ -426,7 +475,7 @@ def _import_database_snapshot(args, connection):
             stream.write("# image_id1\timage_id2\tidx1\tidx2\n")
             for pair_id, rows, cols, blob in connection.execute("SELECT pair_id,rows,cols,data FROM matches ORDER BY pair_id"):
                 first, second = decode_pair_id(pair_id)
-                if (first >= second or first not in keypoints_by_image or second not in keypoints_by_image or cols != 2):
+                if (first >= second or first not in image_cameras or second not in image_cameras or cols != 2):
                     raise ValueError("Invalid raw match pair or dimensions")
                 matches = read_array(blob, "<u4", rows, cols)
                 if rows and (np.any(matches[:, 0] >= keypoints_by_image[first][0]) or
@@ -443,19 +492,23 @@ def _import_database_snapshot(args, connection):
     def geometries():
         for pair_id, rows, cols, blob, config, f_blob, e_blob, h_blob, q_blob, t_blob in connection.execute(query):
             first, second = decode_pair_id(pair_id)
-            if cols != 2: raise ValueError("Expected two verified match columns")
+            if first >= second or first not in image_cameras or second not in image_cameras or cols != 2:
+                raise ValueError("Invalid verified match pair or dimensions")
             matches = read_array(blob, "<u4", rows, cols)
+            if len(matches) and (np.any(matches[:, 0] >= keypoints_by_image[first][0]) or
+                                 np.any(matches[:, 1] >= keypoints_by_image[second][0])):
+                raise ValueError("Verified match index out of range")
             if (q_blob is None) != (t_blob is None):
                 raise ValueError("Relative pose requires both qvec and tvec or both NULL")
             record = dict(pair=(first, second), config=config, angle=-1.0, matches=matches)
             for name, payload in (("F", f_blob), ("E", e_blob), ("H", h_blob)):
                 record[name] = None if payload is None else read_array(payload, "<f8", 3, 3)
             record["pose"] = None if q_blob is None else np.r_[read_array(q_blob, "<f8", 1, 4)[0], read_array(t_blob, "<f8", 1, 3)[0]]
-            if pose_images is not None:
+            if pose_images is not None and first in pose_images and second in pose_images:
                 qvec, tvec = relative_pose(pose_images, first, second)
                 record["pose"] = np.r_[qvec, tvec]
                 record["angle"] = pair_median_angle(pose_images, pose_points, pose_owners, first, second, matches)
-            elif args.compute_pair_angles and config == 2 and len(matches):
+            elif pose_images is None and args.compute_pair_angles and config == 2 and len(matches):
                 if record["pose"] is None:
                     raise ValueError("Relative pose missing for --compute_pair_angles")
                 record["angle"] = relative_pair_median_angle(camera_values, image_cameras, keypoints_by_image,

@@ -48,7 +48,7 @@ The project JSON records photo references, workspace paths, and parameters. Keep
 With `colite` on PATH, run the full CPU pipeline using your own photo directory. On Windows, `colite.exe` accepts the same arguments. Run `colite --capabilities` to see which optional algorithms and accelerators are available in your build.
 
 ```bash
-colite recon_auto --image_path /path/to/photos --output_path output/example --mvs.Colite.patch_match_backend cpu --mesher poisson --simplify 1 --texture 1
+colite recon_auto --image_path /path/to/photos --output_path dev/output/example --mvs.Colite.patch_match_backend cpu --mesher poisson --simplify 1 --texture 1
 ```
 
 | Path relative to `--output_path` | Contents |

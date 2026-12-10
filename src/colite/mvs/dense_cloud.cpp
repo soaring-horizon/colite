@@ -149,9 +149,15 @@ struct TriangleKeyHash {
 };
 
 VoxelKey MakeVoxelKey(const Eigen::Vector3d& xyz, double voxel_size) {
-  return {static_cast<std::int64_t>(std::floor(xyz.x() / voxel_size)),
-          static_cast<std::int64_t>(std::floor(xyz.y() / voxel_size)),
-          static_cast<std::int64_t>(std::floor(xyz.z() / voxel_size))};
+  const Eigen::Array3d indices = (xyz.array() / voxel_size).floor();
+  constexpr double kVoxelIndexLimit = 0x1p63;
+  if (!indices.isFinite().all() || (indices < -kVoxelIndexLimit).any() ||
+      (indices >= kVoxelIndexLimit).any()) {
+    throw std::invalid_argument("Dense cloud voxel coordinates exceed the supported range");
+  }
+  return {static_cast<std::int64_t>(indices.x()),
+          static_cast<std::int64_t>(indices.y()),
+          static_cast<std::int64_t>(indices.z())};
 }
 
 double SquaredDistance(const FusedPoint& lhs, const FusedPoint& rhs) {
@@ -180,10 +186,10 @@ bool TriangleNormalsPass(const FusedPoint& a,
          NormalAngleDegrees(b.normal, c.normal) <= max_normal_angle_degrees;
 }
 
-double TriangleAreaSquared(const FusedPoint& a,
-                           const FusedPoint& b,
-                           const FusedPoint& c) {
-  return (b.xyz - a.xyz).cross(c.xyz - a.xyz).squaredNorm() * 0.25;
+Eigen::Vector3d TriangleCross(const FusedPoint& a,
+                              const FusedPoint& b,
+                              const FusedPoint& c) {
+  return (b.xyz - a.xyz).cross(c.xyz - a.xyz);
 }
 
 std::vector<std::size_t> FindNearestNeighborIndices(
@@ -193,10 +199,13 @@ std::vector<std::size_t> FindNearestNeighborIndices(
   std::vector<std::pair<double, std::size_t>> distances;
   distances.reserve(points.size() - 1);
   for (std::size_t idx = 0; idx < points.size(); ++idx) {
-    if (idx == seed_idx) {
+    if (idx == seed_idx || !IsFinitePoint(points[idx])) {
       continue;
     }
-    distances.emplace_back(SquaredDistance(points[seed_idx], points[idx]), idx);
+    const double distance = SquaredDistance(points[seed_idx], points[idx]);
+    if (std::isfinite(distance)) {
+      distances.emplace_back(distance, idx);
+    }
   }
   std::sort(distances.begin(), distances.end(),
             [](const auto& lhs, const auto& rhs) {
@@ -382,6 +391,9 @@ DenseTriangleMesh MeshDenseCloud(
         "Mesh max candidate neighbors must be at least 2.");
   }
 
+  if (points.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+    throw std::invalid_argument("Dense mesh exceeds the supported vertex count");
+  }
   DenseTriangleMesh mesh;
   mesh.vertices = points;
   if (points.size() < 3) {
@@ -390,6 +402,7 @@ DenseTriangleMesh MeshDenseCloud(
 
   std::unordered_set<TriangleKey, TriangleKeyHash> emitted;
   for (std::size_t i = 0; i < points.size(); ++i) {
+    if (!IsFinitePoint(points[i])) continue;
     const std::vector<std::size_t> neighbors = FindNearestNeighborIndices(
         points, i, options.max_candidate_neighbors);
     for (std::size_t neighbor_a = 0; neighbor_a + 1 < neighbors.size();
@@ -405,11 +418,9 @@ DenseTriangleMesh MeshDenseCloud(
         const FusedPoint& a = points[static_cast<std::size_t>(key.a)];
         const FusedPoint& b = points[static_cast<std::size_t>(key.b)];
         const FusedPoint& c = points[static_cast<std::size_t>(key.c)];
-        if (!IsFinitePoint(a) || !IsFinitePoint(b) || !IsFinitePoint(c)) {
-          continue;
-        }
-        if (TriangleAreaSquared(a, b, c) <=
-            std::numeric_limits<double>::epsilon()) {
+        const Eigen::Vector3d cross = TriangleCross(a, b, c);
+        if (!cross.allFinite() ||
+            cross.squaredNorm() * 0.25 <= std::numeric_limits<double>::epsilon()) {
           continue;
         }
         if (!EdgeLengthsPass(a, b, c, options.max_edge_length)) {
@@ -419,7 +430,13 @@ DenseTriangleMesh MeshDenseCloud(
                                  options.max_normal_angle_degrees)) {
           continue;
         }
-        mesh.triangles.emplace_back(key.a, key.b, key.c);
+        const Eigen::Vector3d normal = a.normal.cast<double>() +
+            b.normal.cast<double>() + c.normal.cast<double>();
+        if (cross.dot(normal) < 0.0) {
+          mesh.triangles.emplace_back(key.a, key.c, key.b);
+        } else {
+          mesh.triangles.emplace_back(key.a, key.b, key.c);
+        }
       }
     }
   }
@@ -472,7 +489,7 @@ DenseTriangleMeshStats ComputeDenseTriangleMeshStats(
         mesh.vertices[static_cast<std::size_t>(triangle.y())];
     const FusedPoint& c =
         mesh.vertices[static_cast<std::size_t>(triangle.z())];
-    const double area = std::sqrt(TriangleAreaSquared(a, b, c));
+    const double area = 0.5 * TriangleCross(a, b, c).norm();
     area_sum += area;
     stats.min_triangle_area = std::min(stats.min_triangle_area, area);
     stats.max_triangle_area = std::max(stats.max_triangle_area, area);
@@ -497,7 +514,9 @@ DenseTriangleMeshStats ComputeDenseTriangleMeshStats(
 
 void WriteDenseTriangleMeshPly(const std::filesystem::path& path,
                                const DenseTriangleMesh& mesh) {
-  std::filesystem::create_directories(path.parent_path());
+  if (!path.parent_path().empty()) {
+    std::filesystem::create_directories(path.parent_path());
+  }
   std::ofstream file(path);
   if (!file) {
     throw std::runtime_error("Failed to write dense triangle mesh: " +

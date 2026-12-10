@@ -24,6 +24,7 @@
 
 #include "colite/core/geometry.h"
 #include "colite/core/parallel.h"
+#include "colite/io/image_reader.h"
 
 namespace colite::mvs {
 namespace {
@@ -696,15 +697,16 @@ bool PackRegions(std::vector<FaceRegion>* regions,
                  double scale) {
   std::vector<std::size_t> order(regions->size());
   for (std::size_t i = 0; i < order.size(); ++i) order[i] = i;
+  const int inner_size = atlas_size - 2 * padding;
   for (FaceRegion& region : *regions) {
-    region.width = std::max(
-        1, static_cast<int>(std::ceil((region.maximum.x() - region.minimum.x()) *
-                                     scale)) +
-               1);
-    region.height = std::max(
-        1, static_cast<int>(std::ceil((region.maximum.y() - region.minimum.y()) *
-                                     scale)) +
-               1);
+    const double width = std::ceil(
+        (static_cast<double>(region.maximum.x()) - region.minimum.x()) * scale);
+    const double height = std::ceil(
+        (static_cast<double>(region.maximum.y()) - region.minimum.y()) * scale);
+    if (!(width >= 0.0 && width < inner_size &&
+          height >= 0.0 && height < inner_size)) return false;
+    region.width = static_cast<int>(width) + 1;
+    region.height = static_cast<int>(height) + 1;
   }
   std::sort(order.begin(), order.end(), [&](std::size_t first,
                                              std::size_t second) {
@@ -718,18 +720,51 @@ bool PackRegions(std::vector<FaceRegion>* regions,
     const int packed_width = region.width + 2 * padding;
     const int packed_height = region.height + 2 * padding;
     if (packed_width > atlas_size || packed_height > atlas_size) return false;
-    if (x + packed_width > atlas_size) {
+    if (packed_width > atlas_size - x) {
       y += shelf_height;
       x = 0;
       shelf_height = 0;
     }
-    if (y + packed_height > atlas_size) return false;
+    if (packed_height > atlas_size - y) return false;
     region.x = x + padding;
     region.y = y + padding;
     x += packed_width;
     shelf_height = std::max(shelf_height, packed_height);
   }
   return true;
+}
+
+void FillRegionPadding(const FaceRegion& region, int padding, int radius,
+                       const cv::Mat& mask, cv::Mat* atlas) {
+  const int margin = std::min(padding, radius);
+  const cv::Rect bounds(region.x - margin, region.y - margin,
+                        region.width + 2 * margin, region.height + 2 * margin);
+  const cv::Mat coverage = mask(bounds);
+  const int valid_pixels = cv::countNonZero(coverage);
+  if (valid_pixels == 0 ||
+      static_cast<std::size_t>(valid_pixels) == coverage.total()) return;
+
+  cv::Mat distances;
+  cv::Mat labels;
+  cv::distanceTransform(255 - coverage, distances, labels, cv::DIST_L2,
+                        cv::DIST_MASK_5, cv::DIST_LABEL_PIXEL);
+  cv::Mat pixels = (*atlas)(bounds);
+  std::vector<cv::Vec3b> colors(static_cast<std::size_t>(valid_pixels) + 1);
+  for (int y = 0; y < coverage.rows; ++y) {
+    for (int x = 0; x < coverage.cols; ++x) {
+      if (coverage.at<std::uint8_t>(y, x)) {
+        colors[labels.at<int>(y, x)] = pixels.at<cv::Vec3b>(y, x);
+      }
+    }
+  }
+  for (int y = 0; y < coverage.rows; ++y) {
+    for (int x = 0; x < coverage.cols; ++x) {
+      if (!coverage.at<std::uint8_t>(y, x) &&
+          distances.at<float>(y, x) <= radius) {
+        pixels.at<cv::Vec3b>(y, x) = colors[labels.at<int>(y, x)];
+      }
+    }
+  }
 }
 
 cv::Vec3b BilinearSample(const cv::Mat& image, const Eigen::Vector2f& pixel) {
@@ -1001,9 +1036,9 @@ MeshTextureView ReadMeshTextureView(const PatchMatchView& geometry,
       geometry.camera.height > static_cast<unsigned>(std::numeric_limits<int>::max())) {
     throw std::invalid_argument("Invalid texture camera dimensions");
   }
-  cv::Mat image = cv::imread(image_path.string(), cv::IMREAD_COLOR);
+  cv::Mat image = ReadImageFile(image_path, cv::IMREAD_COLOR);
   if (image.empty()) {
-    throw std::runtime_error("Failed to read texture image: " + image_path.string());
+    throw std::runtime_error("Failed to read texture image: " + image_path.u8string());
   }
   const cv::Size size(static_cast<int>(geometry.camera.width),
                        static_cast<int>(geometry.camera.height));
@@ -1038,11 +1073,7 @@ TexturedTriangleMesh TextureMesh(const DenseTriangleMesh& mesh,
   if (views.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
     throw std::invalid_argument("Too many texture views");
   }
-  struct ThreadBudget {
-    int previous = parallel::getNumThreads();
-    explicit ThreadBudget(int count) { parallel::setNumThreads(count); }
-    ~ThreadBudget() { parallel::setNumThreads(previous); }
-  } budget(options.num_threads);
+  const parallel::ScopedNumThreads budget(options.num_threads);
   for (const Eigen::Vector3i& face : mesh.triangles) {
     if (face.minCoeff() < 0 ||
         face.maxCoeff() >= static_cast<int>(mesh.vertices.size()) ||
@@ -1202,14 +1233,11 @@ TexturedTriangleMesh TextureMesh(const DenseTriangleMesh& mesh,
       }
     }
   }
-  for (int iteration = 0; iteration < options.inpaint_radius;
-       ++iteration) {
-    cv::Mat dilated_atlas;
-    cv::Mat dilated_mask;
-    cv::dilate(result.texture_atlas, dilated_atlas, cv::Mat());
-    cv::dilate(mask, dilated_mask, cv::Mat());
-    dilated_atlas.copyTo(result.texture_atlas, dilated_mask - mask);
-    mask = dilated_mask;
+  if (options.inpaint_radius > 0) {
+    for (const auto& region : regions) {
+      FillRegionPadding(region, options.atlas_patch_padding,
+                        options.inpaint_radius, mask, &result.texture_atlas);
+    }
   }
   return result;
 }

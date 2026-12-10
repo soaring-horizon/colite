@@ -20,15 +20,15 @@ namespace {
 
 cv::Mat ReadMask(const std::filesystem::path& path) {
   if (!std::filesystem::is_regular_file(path))
-    throw std::invalid_argument("Image mask file does not exist: " + path.string());
-  auto mask = cv::imread(path.string(), cv::IMREAD_GRAYSCALE | cv::IMREAD_IGNORE_ORIENTATION);
-  if (mask.empty()) throw std::invalid_argument("Cannot decode image mask: " + path.string());
+    throw std::invalid_argument("Image mask file does not exist: " + path.u8string());
+  auto mask = ReadImageFile(path, cv::IMREAD_GRAYSCALE | cv::IMREAD_IGNORE_ORIENTATION);
+  if (mask.empty()) throw std::invalid_argument("Cannot decode image mask: " + path.u8string());
   return mask;
 }
 
 std::string FileKey(const std::filesystem::path& path) {
   std::ifstream stream(path, std::ios::binary);
-  if (!stream) throw std::runtime_error("Cannot read image mask: " + path.string());
+  if (!stream) throw std::runtime_error("Cannot read image mask: " + path.u8string());
   std::uint64_t hash = 1469598103934665603ULL;
   std::array<char, 65536> buffer;
   while (stream) {
@@ -38,7 +38,7 @@ std::string FileKey(const std::filesystem::path& path) {
       hash *= 1099511628211ULL;
     }
   }
-  if (!stream.eof()) throw std::runtime_error("Failed to fingerprint image mask: " + path.string());
+  if (!stream.eof()) throw std::runtime_error("Failed to fingerprint image mask: " + path.u8string());
   std::ostringstream key;
   key << std::hex << hash;
   return key.str();
@@ -51,13 +51,14 @@ std::filesystem::path ResolveMask(const std::filesystem::path& root,
   const auto relative = std::filesystem::absolute(image).lexically_normal().lexically_relative(
       std::filesystem::absolute(root).lexically_normal());
   if (relative.empty() || *relative.begin() == "..")
-    throw std::invalid_argument("Image mask requires an image below image_path: " + image.string());
-  auto path = masks / (relative.generic_string() + ".png");
+    throw std::invalid_argument("Image mask requires an image below image_path: " + image.u8string());
+  auto path = masks / relative;
+  path += ".png";
   if (std::filesystem::is_regular_file(path)) return path;
   auto alternate = relative;
   alternate.replace_extension(".png");
   if (std::filesystem::is_regular_file(masks / alternate)) return masks / alternate;
-  throw std::invalid_argument("Image mask file does not exist: " + path.string());
+  throw std::invalid_argument("Image mask file does not exist: " + path.u8string());
 }
 
 bool Allows(const cv::Mat& mask, std::int64_t x, std::int64_t y) {
@@ -84,8 +85,8 @@ FeatureMasks::FeatureMasks(const std::filesystem::path& image_root,
   if (images.empty()) throw std::invalid_argument("Image masks require input images");
   auto impl = std::make_shared<Impl>();
   std::vector<std::pair<std::string, std::string>> keys{{"algorithm", "colmap_image_masks_v1"},
-      {"mask_path", options.mask_path.generic_string()},
-      {"camera_mask_path", options.camera_mask_path.generic_string()}};
+      {"mask_path", options.mask_path.generic_u8string()},
+      {"camera_mask_path", options.camera_mask_path.generic_u8string()}};
   if (!options.camera_mask_path.empty()) {
     impl->camera_mask = ReadMask(options.camera_mask_path);
     keys.emplace_back("camera_mask_content", FileKey(options.camera_mask_path));
@@ -94,12 +95,12 @@ FeatureMasks::FeatureMasks(const std::filesystem::path& image_root,
     Impl::ImageMask entry;
     entry.orientation = ReadExifOrientation(image);
     entry.encoded_size = ReadImageSizeWithExifOrientation(image);
-    if (entry.encoded_size.empty()) throw std::invalid_argument("Cannot read masked image: " + image.string());
+    if (entry.encoded_size.empty()) throw std::invalid_argument("Cannot read masked image: " + image.u8string());
     if (entry.orientation >= 5) std::swap(entry.encoded_size.width, entry.encoded_size.height);
     if (!options.mask_path.empty()) {
       entry.path = ResolveMask(image_root, image, options.mask_path);
       ReadMask(entry.path);
-      keys.emplace_back(entry.path.generic_string(), FileKey(entry.path));
+      keys.emplace_back(entry.path.generic_u8string(), FileKey(entry.path));
     }
     impl->images.emplace(image.lexically_normal(), std::move(entry));
   }

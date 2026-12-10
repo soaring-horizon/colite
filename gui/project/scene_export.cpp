@@ -19,6 +19,7 @@ void exportScene(const QString& source, const QString& destination,
   if (!QFileInfo::exists(source)) throw std::runtime_error("Model does not exist");
   QTemporaryDir staging(target.dir().filePath(".colite-export-XXXXXX"));
   if (!staging.isValid()) throw std::runtime_error("Cannot create export directory");
+  QString texturePath, textureExportName;
   const auto copy = [&](const QString& path, const QString& name, bool ply) {
     QFile input(path), output(QDir(staging.path()).filePath(name));
     if (!input.open(QIODevice::ReadOnly) || !output.open(QIODevice::WriteOnly))
@@ -27,9 +28,14 @@ void exportScene(const QString& source, const QString& destination,
       bool ended = false;
       for (int i = 0; i < 10000 && !input.atEnd(); ++i) {
         auto line = input.readLine(16384);
-        if (line.startsWith("comment TextureFile ")) {
-          const auto original = QString::fromLatin1(line.mid(20)).trimmed();
-          line = "comment TextureFile texture." + QFileInfo(original).suffix().toLatin1() + "\n";
+        if (line.size() >= 16383) throw std::runtime_error("PLY export header line too long");
+        const auto texture = plyTextureFromComment(path, line);
+        if (!texture.isEmpty()) {
+          if (!texturePath.isEmpty()) throw std::runtime_error("Duplicate PLY texture reference");
+          texturePath = texture;
+          const auto suffix = QFileInfo(texturePath).suffix();
+          textureExportName = suffix.isEmpty() ? QStringLiteral("texture") : "texture." + suffix;
+          line = "comment TextureFile " + textureExportName.toUtf8() + "\n";
         }
         if (output.write(line) != line.size()) throw std::runtime_error("Cannot write export header");
         if (line.trimmed() == "end_header") { ended = true; break; }
@@ -50,16 +56,7 @@ void exportScene(const QString& source, const QString& destination,
     }
   } else {
     copy(source, "model.ply", true);
-    QFile header(source);
-    if (!header.open(QIODevice::ReadOnly)) throw std::runtime_error("Cannot read model header");
-    for (int i = 0; i < 10000 && !header.atEnd(); ++i) {
-      const auto line = header.readLine(16384).trimmed();
-      if (line.startsWith("comment TextureFile ")) {
-        const auto texture = QFileInfo(source).dir().filePath(QString::fromLatin1(line.mid(20)));
-        copy(texture, "texture." + QFileInfo(texture).suffix(), false);
-      }
-      if (line == "end_header") break;
-    }
+    if (!texturePath.isEmpty()) copy(texturePath, textureExportName, false);
   }
   check();
   const auto result = validateScene(QFileInfo(source).isDir() ? staging.path() : QDir(staging.path()).filePath("model.ply"), cancelled);

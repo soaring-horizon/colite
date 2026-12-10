@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <limits>
 #include <mutex>
 #include <optional>
@@ -161,29 +162,28 @@ class DeviceBuffer {
   }
 
   bool Resize(std::size_t size) {
-    bool allocated = false;
     if (size > capacity_) {
-      Release();
-      capacity_ = size;
-      if (capacity_ > 0) {
-        CudaCheck(cudaMalloc(&ptr_, sizeof(T) * capacity_));
-      }
-      allocated = true;
+      AllocateExact(size);
+      return true;
     }
     size_ = size;
-    return allocated;
+    return false;
   }
 
   std::size_t size() const { return size_; }
   std::size_t capacity() const { return capacity_; }
 
   void AllocateExact(std::size_t size) {
+    if (size > std::numeric_limits<std::size_t>::max() / sizeof(T)) {
+      throw std::length_error("CUDA device buffer size overflows.");
+    }
     Release();
+    if (size == 0) return;
+    T* pointer = nullptr;
+    CudaCheck(cudaMalloc(&pointer, sizeof(T) * size));
+    ptr_ = pointer;
     size_ = size;
     capacity_ = size;
-    if (capacity_ > 0) {
-      CudaCheck(cudaMalloc(&ptr_, sizeof(T) * capacity_));
-    }
   }
 
   void CopyFromHost(const std::vector<T>& values) {
@@ -285,11 +285,14 @@ class PinnedHostBuffer {
   bool Resize(std::size_t size) {
     bool allocated = false;
     if (size > capacity_) {
-      Release();
-      capacity_ = size;
-      if (capacity_ > 0) {
-        CudaCheck(cudaMallocHost(&ptr_, sizeof(T) * capacity_));
+      if (size > std::numeric_limits<std::size_t>::max() / sizeof(T)) {
+        throw std::length_error("CUDA pinned buffer size overflows.");
       }
+      Release();
+      T* pointer = nullptr;
+      CudaCheck(cudaMallocHost(&pointer, sizeof(T) * size));
+      ptr_ = pointer;
+      capacity_ = size;
       allocated = true;
     }
     size_ = size;
@@ -450,34 +453,36 @@ class FloatLayeredTexture {
         height_ != height || depth_ != depth || filter_mode_ != filter_mode;
     if (needs_allocation) {
       Release();
-      width_ = width;
-      height_ = height;
-      depth_ = depth;
-      filter_mode_ = filter_mode;
+      FloatLayeredTexture replacement;
+      replacement.width_ = width;
+      replacement.height_ = height;
+      replacement.depth_ = depth;
+      replacement.filter_mode_ = filter_mode;
 
       const cudaChannelFormatDesc channel_desc =
           cudaCreateChannelDesc<float>();
       const cudaExtent extent = make_cudaExtent(
-          static_cast<std::size_t>(width_), static_cast<std::size_t>(height_),
-          static_cast<std::size_t>(depth_));
-      CudaCheck(cudaMalloc3DArray(&array_, &channel_desc, extent,
+          static_cast<std::size_t>(width), static_cast<std::size_t>(height),
+          static_cast<std::size_t>(depth));
+      CudaCheck(cudaMalloc3DArray(&replacement.array_, &channel_desc, extent,
                                   cudaArrayLayered));
 
       cudaResourceDesc resource_desc;
       std::memset(&resource_desc, 0, sizeof(resource_desc));
       resource_desc.resType = cudaResourceTypeArray;
-      resource_desc.res.array.array = array_;
+      resource_desc.res.array.array = replacement.array_;
 
       cudaTextureDesc texture_desc;
       std::memset(&texture_desc, 0, sizeof(texture_desc));
       texture_desc.addressMode[0] = cudaAddressModeBorder;
       texture_desc.addressMode[1] = cudaAddressModeBorder;
       texture_desc.addressMode[2] = cudaAddressModeBorder;
-      texture_desc.filterMode = filter_mode_;
+      texture_desc.filterMode = filter_mode;
       texture_desc.readMode = cudaReadModeElementType;
       texture_desc.normalizedCoords = false;
-      CudaCheck(cudaCreateTextureObject(&texture_, &resource_desc,
+      CudaCheck(cudaCreateTextureObject(&replacement.texture_, &resource_desc,
                                         &texture_desc, nullptr));
+      MoveFrom(&replacement);
     }
 
     cudaMemcpy3DParms copy_params;
@@ -577,24 +582,42 @@ class CudaPatchMatchWorkspace {
   CudaPatchMatchWorkspace() = default;
   CudaPatchMatchWorkspace(const CudaPatchMatchWorkspace&) = delete;
   CudaPatchMatchWorkspace& operator=(const CudaPatchMatchWorkspace&) = delete;
-  ~CudaPatchMatchWorkspace() {
-    if (stream_ != nullptr) {
-      cudaStreamDestroy(stream_);
-    }
-  }
+  ~CudaPatchMatchWorkspace() { Reset(); }
 
   cudaStream_t Stream() {
+    int device = -1;
+    CudaCheck(cudaGetDevice(&device));
+    if (stream_ != nullptr && device_ != device) Reset();
     if (stream_ == nullptr) {
-      const cudaError_t status = cudaStreamCreate(&stream_);
-      if (status != cudaSuccess) {
-        throw std::runtime_error(cudaGetErrorString(status));
-      }
+      cudaStream_t stream = nullptr;
+      CudaCheck(cudaStreamCreate(&stream));
+      stream_ = stream;
+      device_ = device;
+      storage_.emplace();
     }
     return stream_;
   }
 
-  CudaPatchMatchWorkspaceStorage storage_;
+  CudaPatchMatchWorkspaceStorage& Storage() { return *storage_; }
+
+ private:
+  void Reset() noexcept {
+    if (stream_ == nullptr) return;
+    int previous = -1;
+    const bool restore = cudaGetDevice(&previous) == cudaSuccess &&
+                         previous != device_;
+    if (restore) cudaSetDevice(device_);
+    cudaStreamSynchronize(stream_);
+    storage_.reset();
+    cudaStreamDestroy(stream_);
+    if (restore) cudaSetDevice(previous);
+    stream_ = nullptr;
+    device_ = -1;
+  }
+
+  std::optional<CudaPatchMatchWorkspaceStorage> storage_;
   cudaStream_t stream_ = nullptr;
+  int device_ = -1;
 };
 
 void DestroyCudaPatchMatchWorkspace(CudaPatchMatchWorkspace* workspace) {
@@ -2281,41 +2304,30 @@ __global__ void PropagationKernel(cudaTextureObject_t reference_texture,
                                   DevicePatchMatchOptions options,
                                   int direction,
                                   DeviceCounters* counters) {
-  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-  const int num_pixels = options.width * options.height;
-  if (idx >= num_pixels) {
+  const bool horizontal = direction < 2;
+  const int line = blockIdx.x * blockDim.x + threadIdx.x;
+  if (line >= (horizontal ? options.height : options.width)) {
     return;
   }
-  const int row = idx / options.width;
-  const int col = idx - row * options.width;
-  const auto samples = PrepareSourceSamples(reference_texture,
-      source_images_texture, source_depth_maps_texture, poses_texture,
-      selection_texture, dynamic_probabilities, source_images, depth_map,
-      normal_map, cost_map, options, col, row);
-  if (direction == 0) {
-    TryUpdateFromNeighbor(reference_texture, source_images_texture,
-                          source_depth_maps_texture, poses_texture,
-                          selection_texture, dynamic_probabilities,
-                          source_images, depth_map, normal_map, cost_map,
-                          options, row, col, row, col - 1, counters, &samples);
-  } else if (direction == 1) {
-    TryUpdateFromNeighbor(reference_texture, source_images_texture,
-                          source_depth_maps_texture, poses_texture,
-                          selection_texture, dynamic_probabilities,
-                          source_images, depth_map, normal_map, cost_map,
-                          options, row, col, row, col + 1, counters, &samples);
-  } else if (direction == 2) {
-    TryUpdateFromNeighbor(reference_texture, source_images_texture,
-                          source_depth_maps_texture, poses_texture,
-                          selection_texture, dynamic_probabilities,
-                          source_images, depth_map, normal_map, cost_map,
-                          options, row, col, row - 1, col, counters, &samples);
-  } else {
-    TryUpdateFromNeighbor(reference_texture, source_images_texture,
-                          source_depth_maps_texture, poses_texture,
-                          selection_texture, dynamic_probabilities,
-                          source_images, depth_map, normal_map, cost_map,
-                          options, row, col, row + 1, col, counters, &samples);
+  const bool forward = (direction & 1) == 0;
+  const int length = horizontal ? options.width : options.height;
+  const int stride = forward ? 1 : -1;
+  // Each thread owns a complete row or column, so the predecessor is always
+  // read after that same thread has written its full depth/normal hypothesis.
+  for (int step = 0; step < length; ++step) {
+    const int position = forward ? step : length - 1 - step;
+    const int row = horizontal ? line : position;
+    const int col = horizontal ? position : line;
+    const auto samples = PrepareSourceSamples(
+        reference_texture, source_images_texture, source_depth_maps_texture,
+        poses_texture, selection_texture, dynamic_probabilities, source_images,
+        depth_map, normal_map, cost_map, options, col, row);
+    TryUpdateFromNeighbor(
+        reference_texture, source_images_texture, source_depth_maps_texture,
+        poses_texture, selection_texture, dynamic_probabilities, source_images,
+        depth_map, normal_map, cost_map, options, row, col,
+        horizontal ? row : row - stride, horizontal ? col - stride : col,
+        counters, &samples);
   }
 }
 
@@ -2971,6 +2983,23 @@ void CopyNormalizedNormalMapToBuffer(
   }
 }
 
+void CheckCudaProjection(const Camera& camera) {
+  if (!camera.VerifyParams()) {
+    throw std::invalid_argument("CUDA PatchMatch received invalid camera intrinsics.");
+  }
+  const auto& spec = GetCameraModelSpec(camera.model_id);
+  if (spec.is_fisheye ||
+      std::any_of(spec.distortion_idxs.begin(), spec.distortion_idxs.end(),
+                  [&camera](std::size_t idx) { return camera.params[idx] != 0.0; })) {
+    throw std::invalid_argument(
+        "CUDA PatchMatch requires undistorted cameras. Run image_undistorter or use the CPU backend.");
+  }
+  const auto intrinsics = camera.CalibrationMatrix().cast<float>().eval();
+  if (!intrinsics.allFinite() || intrinsics(0, 0) <= 0.0F || intrinsics(1, 1) <= 0.0F) {
+    throw std::invalid_argument("CUDA PatchMatch camera intrinsics exceed the supported precision.");
+  }
+}
+
 void ValidateRequest(const CudaPatchMatchRequest& request) {
   if (request.reference_view == nullptr || request.source_views == nullptr ||
       request.reference_image == nullptr || request.source_images == nullptr) {
@@ -3012,6 +3041,41 @@ void ValidateRequest(const CudaPatchMatchRequest& request) {
   if (request.source_views->size() > kMaxCudaSourceImages) {
     throw std::invalid_argument(
         "CUDA PatchMatch currently supports at most 32 source images.");
+  }
+  CheckCudaProjection(request.reference_view->camera);
+  const std::size_t width = request.reference_image->Width();
+  const std::size_t height = request.reference_image->Height();
+  // Kernels use signed indices for both source planes and packed normals.
+  constexpr auto max_index = std::numeric_limits<int>::max() - kThreadsPerBlock;
+  const auto max_pixels = static_cast<std::size_t>(max_index) /
+                          std::max<std::size_t>(3, request.source_images->size());
+  if (width > max_pixels / height) {
+    throw std::invalid_argument("CUDA PatchMatch reference image and source "
+                                "count exceed the kernel index range.");
+  }
+  std::size_t max_width = 0;
+  std::size_t max_height = 0;
+  for (std::size_t i = 0; i < request.source_images->size(); ++i) {
+    CheckCudaProjection(request.source_views->at(i).camera);
+    const auto& image = request.source_images->at(i);
+    if (image.Empty()) {
+      throw std::invalid_argument("CUDA PatchMatch source image is empty.");
+    }
+    max_width = std::max(max_width, image.Width());
+    max_height = std::max(max_height, image.Height());
+    if (source_depth_count == 0) continue;
+    const DenseDepthMap* depth = request.source_depth_maps != nullptr
+                                     ? &request.source_depth_maps->at(i)
+                                     : request.source_depth_map_ptrs->at(i);
+    if (depth == nullptr || depth->Width() != image.Width() ||
+        depth->Height() != image.Height()) {
+      throw std::invalid_argument("CUDA PatchMatch source depth dimensions "
+                                  "must match the source image.");
+    }
+  }
+  if (max_width > std::numeric_limits<std::size_t>::max() / sizeof(float) /
+                      request.source_images->size() / max_height) {
+    throw std::invalid_argument("CUDA PatchMatch source texture size overflows.");
   }
   if (!std::isfinite(request.depth_min) || !std::isfinite(request.depth_max) ||
       request.depth_min <= 0.0F || request.depth_max < request.depth_min) {
@@ -3273,10 +3337,19 @@ std::optional<PatchMatchStereoResult> RunCudaPatchMatchStereoSingleScale(
     const double cuda_request_validation_time_ms =
         ElapsedMilliseconds(validation_start, SteadyClock::now());
     CudaPatchMatchWorkspace local_workspace;
-    CudaPatchMatchWorkspaceStorage& workspace_storage =
-        (workspace == nullptr ? local_workspace.storage_ : workspace->storage_);
-    cudaStream_t stream =
-        workspace == nullptr ? local_workspace.Stream() : workspace->Stream();
+    auto& active_workspace = workspace == nullptr ? local_workspace : *workspace;
+    const cudaStream_t stream = active_workspace.Stream();
+    auto& workspace_storage = active_workspace.Storage();
+    struct SynchronizeOnFailure {
+      cudaStream_t stream;
+      int exceptions = std::uncaught_exceptions();
+      ~SynchronizeOnFailure() {
+        if (std::uncaught_exceptions() > exceptions) {
+          cudaStreamSynchronize(stream);
+          cudaGetLastError();
+        }
+      }
+    } synchronize_on_failure{stream};
     const SteadyClock::time_point total_start = SteadyClock::now();
     const SteadyClock::time_point upload_start = SteadyClock::now();
     double cuda_upload_time_ms = 0.0;
@@ -3716,7 +3789,7 @@ std::optional<PatchMatchStereoResult> RunCudaPatchMatchStereoSingleScale(
     const std::size_t history_steps_per_iteration =
         request.options.propagation_schedule == PatchMatchPropagationSchedule::kCheckerboard
             ? request.options.checkerboard_propagation_rounds
-            : (request.options.propagation_schedule == PatchMatchPropagationSchedule::kFourDirection ? 4 : 2);
+            : 4;
     const auto next_sampling_options = [&]() {
       auto sampled_options = device_options;
       sampled_options.source_sampling_seed =
@@ -3807,7 +3880,9 @@ std::optional<PatchMatchStereoResult> RunCudaPatchMatchStereoSingleScale(
       };
       const auto run_direction = [&](int direction) {
         const auto sampled_options = next_sampling_options();
-        PropagationKernel<<<search_blocks, search_threads, 0, stream>>>(
+        const int lines = direction < 2 ? height : width;
+        const int line_blocks = (lines + search_threads - 1) / search_threads;
+        PropagationKernel<<<line_blocks, search_threads, 0, stream>>>(
             reference_texture.get(), source_images_texture.get(),
             use_source_depth_maps ? source_depth_maps_texture.get() : 0,
             poses_texture.get(),
@@ -3841,7 +3916,11 @@ std::optional<PatchMatchStereoResult> RunCudaPatchMatchStereoSingleScale(
         case PatchMatchPropagationSchedule::kForwardBackward:
           run_direction(0);
           update_selection_probabilities();
+          run_direction(2);
+          update_selection_probabilities();
           run_direction(1);
+          update_selection_probabilities();
+          run_direction(3);
           break;
         case PatchMatchPropagationSchedule::kFourDirection:
           run_direction(0);
@@ -4094,9 +4173,6 @@ std::optional<PatchMatchStereoResult> RunCudaPatchMatchStereoSingleScale(
     result.summary.cuda_stream_kernel_launches = cuda_stream_kernel_launches;
     switch (request.options.propagation_schedule) {
       case PatchMatchPropagationSchedule::kForwardBackward:
-        result.summary.num_forward_sweeps = request.options.num_iterations;
-        result.summary.num_backward_sweeps = request.options.num_iterations;
-        break;
       case PatchMatchPropagationSchedule::kFourDirection:
         result.summary.num_forward_sweeps = request.options.num_iterations;
         result.summary.num_backward_sweeps = request.options.num_iterations;

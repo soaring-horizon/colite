@@ -118,15 +118,26 @@ std::string MapperConfigHash(const MapperControllerOptions& options) {
     entries.emplace_back("global_rotation_error", SfmNumberKey(g.rotation_averaging.max_relative_rotation_error_deg));
     entries.emplace_back("global_direction_error", SfmNumberKey(g.positioning.max_direction_residual));
     entries.emplace_back("global_filter_outliers", g.positioning.filter_outliers ? "1" : "0");
+    entries.emplace_back("global_min_median_angle", SfmNumberKey(g.view_graph.min_median_triangulation_angle_deg));
+    entries.emplace_back("global_calibrated_only", g.view_graph.calibrated_only ? "1" : "0");
+    entries.emplace_back("global_cycle_support", std::to_string(g.view_graph.min_rotation_cycle_support));
+    entries.emplace_back("global_rotation_convergence", SfmNumberKey(g.rotation_averaging.convergence_threshold_deg));
+    entries.emplace_back("global_scale_regularization", SfmNumberKey(g.positioning.scale_regularization));
+    entries.emplace_back("global_min_registered", std::to_string(g.min_num_registered_images));
+    entries.emplace_back("global_min_points", std::to_string(g.min_num_points3d));
+    entries.emplace_back("global_fixed_rotation_ba", g.run_fixed_rotation_bundle_adjustment ? "1" : "0");
+    entries.emplace_back("global_retriangulate", g.run_retriangulation ? "1" : "0");
+    entries.emplace_back("global_filter", g.run_observation_filter ? "1" : "0");
+    entries.emplace_back("global_ba", g.run_bundle_adjustment ? "1" : "0");
   }
   if (!options.input_model_path.empty()) {
-    entries.emplace_back("input_model", options.input_model_path.lexically_normal().generic_string());
+    entries.emplace_back("input_model", options.input_model_path.lexically_normal().generic_u8string());
     entries.emplace_back("input_format", ColmapModelFormatToString(options.input_model_format));
     entries.emplace_back("input_model_fingerprint",
                          ColmapModelFingerprint(options.input_model_path, options.input_model_format));
   }
   if (!options.image_path.empty()) {
-    entries.emplace_back("image_path", options.image_path.lexically_normal().generic_string());
+    entries.emplace_back("image_path", options.image_path.lexically_normal().generic_u8string());
   }
   for (const auto& name : options.ba_refine_camera_param_names) entries.emplace_back("ba_param_" + name, "1");
   return StableConfigHash(entries);
@@ -270,10 +281,10 @@ MapperControllerSummary MapperController::Run() const {
       !std::filesystem::is_directory(options_.image_path)) {
     throw std::invalid_argument("--image_path must be an existing image directory");
   }
-  LOG(INFO) << "Mapper: workspace=" << options_.workspace_path.string()
+  LOG(INFO) << "Mapper: workspace=" << options_.workspace_path.u8string()
             << " multiple_models=" << (options_.multiple_models ? 1 : 0)
             << " merge_models=" << (options_.merge_models ? 1 : 0)
-            << " input_model=" << options_.input_model_path.string();
+            << " input_model=" << options_.input_model_path.u8string();
   const std::string config_hash = MapperConfigHash(options_);
   const auto cached_summary =
       ReadCachedMapperSummary(options_.workspace_path, config_hash);
@@ -316,16 +327,12 @@ MapperControllerSummary MapperController::Run() const {
   if (!options_.image_path.empty()) {
     for (const auto& [id, image] : reconstruction.Images()) {
       reconstruction.GetImage(id).file_path =
-          (options_.image_path / image.name).string();
+          (options_.image_path / std::filesystem::u8path(image.name)).u8string();
     }
   }
   stage_times.Record("reconstruction_read");
 
-  struct ThreadScope {
-    int previous = parallel::getNumThreads();
-    explicit ThreadScope(int count) { parallel::setNumThreads(count <= 0 ? -1 : count); }
-    ~ThreadScope() { parallel::setNumThreads(previous); }
-  } mapper_threads(mapping_options.num_threads);
+  const parallel::ScopedNumThreads mapper_threads(mapping_options.num_threads);
   LOG(INFO) << "Mapper CPU threads=" << parallel::getNumThreads();
   MultiModelMappingOptions multi_options;
   multi_options.mapping = mapping_options;
@@ -343,10 +350,7 @@ MapperControllerSummary MapperController::Run() const {
   MultiModelMappingResult result;
   if (options_.global_mapping) {
     auto global = options_.global_options;
-    global.triangulation = mapping_options.mapper.triangulation;
-    global.bundle_adjustment = mapping_options.global_bundle_adjustment;
-    global.fixed_rotation_bundle_adjustment = mapping_options.global_bundle_adjustment;
-    global.observation_filter = mapping_options.global_observation_filter;
+    ApplyGlobalMappingRefinementOptions(mapping_options, &global);
     const auto summary = RunGlobalMapping(graph, global, &reconstruction);
     if (!summary.success) throw std::runtime_error("Global mapping failed: " + summary.message);
     IncrementalMappingSummary compatible;

@@ -4,6 +4,7 @@
 #include <cmath>
 #include <fstream>
 #include <iomanip>
+#include <locale>
 #include <numeric>
 #include <sstream>
 #include <stdexcept>
@@ -205,6 +206,7 @@ void VocabularyTree::Write(const std::filesystem::path& path) const {
     throw std::runtime_error("failed to write vocabulary tree: " +
                              path.string());
   }
+  file.imbue(std::locale::classic());
   file << "COLITE_VOCAB_TREE 2 " << descriptor_dim << " " << branching
        << " " << num_iterations << " " << nodes.size() << " "
        << NumVisualWords() << "\n" << std::setprecision(9);
@@ -221,6 +223,10 @@ void VocabularyTree::Write(const std::filesystem::path& path) const {
     }
     file << "\n";
   }
+  file.close();
+  if (!file) {
+    throw std::runtime_error("failed to write vocabulary tree: " + path.string());
+  }
 }
 
 VocabularyTree VocabularyTree::Read(const std::filesystem::path& path) {
@@ -229,28 +235,34 @@ VocabularyTree VocabularyTree::Read(const std::filesystem::path& path) {
     throw std::invalid_argument("failed to open vocab tree file: " +
                                 path.string());
   }
+  file.imbue(std::locale::classic());
   std::string magic;
   int version = 0;
   VocabularyTree tree;
   file >> magic >> version >> tree.descriptor_dim;
-  if (magic != "COLITE_VOCAB_TREE" || tree.descriptor_dim == 0) {
+  if (!file || magic != "COLITE_VOCAB_TREE" || tree.descriptor_dim == 0) {
     throw std::invalid_argument("unsupported vocab tree header: " +
                                 path.string());
   }
+  // Only grow containers as their contents are read successfully.
+  const auto read_center = [&] {
+    DescriptorVector center;
+    for (std::size_t dim = 0; dim < tree.descriptor_dim; ++dim) {
+      float value = 0;
+      if (!(file >> value) || !std::isfinite(value)) {
+        throw std::invalid_argument("invalid vocab tree center: " + path.string());
+      }
+      center.push_back(value);
+    }
+    return center;
+  };
   if (version == 1) {
     tree.branching = 0;
     tree.num_iterations = 0;
     tree.nodes.emplace_back();
-    DescriptorVector word(tree.descriptor_dim);
-    while (file >> word[0]) {
-      for (std::size_t dim = 1; dim < tree.descriptor_dim; ++dim) {
-        if (!(file >> word[dim])) {
-          throw std::invalid_argument("invalid legacy vocab tree: " +
-                                      path.string());
-        }
-      }
+    while ((file >> std::ws) && !file.eof()) {
       VocabularyTreeNode leaf;
-      leaf.center = word;
+      leaf.center = read_center();
       leaf.word_id = tree.nodes.size() - 1;
       tree.nodes.push_back(std::move(leaf));
       tree.nodes[0].children.push_back(tree.nodes.size() - 1);
@@ -266,32 +278,62 @@ VocabularyTree VocabularyTree::Read(const std::filesystem::path& path) {
   }
   std::size_t node_count = 0;
   std::size_t word_count = 0;
-  file >> tree.branching >> tree.num_iterations >> node_count >> word_count;
-  tree.nodes.resize(node_count);
-  for (VocabularyTreeNode& node : tree.nodes) {
+  if (!(file >> tree.branching >> tree.num_iterations >> node_count >> word_count) ||
+      node_count == 0 || word_count == 0 || word_count > node_count) {
+    throw std::invalid_argument("vocab tree metadata is inconsistent");
+  }
+  for (std::size_t index = 0; index < node_count; ++index) {
+    VocabularyTreeNode node;
     long long word_id = -1;
     std::size_t child_count = 0;
-    file >> word_id >> child_count;
-    node.children.resize(child_count);
-    for (std::size_t& child : node.children) {
-      file >> child;
-      if (child >= node_count) {
+    if (!(file >> word_id >> child_count) || child_count >= node_count) {
+      throw std::invalid_argument("invalid vocab tree node");
+    }
+    for (std::size_t i = 0; i < child_count; ++i) {
+      std::size_t child = 0;
+      if (!(file >> child) || child == 0 || child >= node_count) {
         throw std::invalid_argument("vocab tree child index is invalid");
       }
+      node.children.push_back(child);
     }
-    node.center.resize(tree.descriptor_dim);
-    for (float& value : node.center) {
-      file >> value;
-    }
-    if (!file) {
-      throw std::invalid_argument("truncated vocab tree file");
-    }
-    if (word_id >= 0) {
+    node.center = read_center();
+    if (node.IsLeaf()) {
+      if (word_id < 0 || static_cast<unsigned long long>(word_id) >= word_count) {
+        throw std::invalid_argument("vocab tree leaf word ID is invalid");
+      }
       node.word_id = static_cast<std::size_t>(word_id);
+    } else if (word_id != -1) {
+      throw std::invalid_argument("vocab tree internal node has a word ID");
+    }
+    tree.nodes.push_back(std::move(node));
+  }
+  if (tree.NumVisualWords() != word_count) {
+    throw std::invalid_argument("vocab tree metadata is inconsistent");
+  }
+  std::vector<bool> has_parent(node_count, false);
+  std::vector<bool> has_word(word_count, false);
+  for (const VocabularyTreeNode& node : tree.nodes) {
+    if (node.IsLeaf()) {
+      if (has_word[node.word_id]) {
+        throw std::invalid_argument("vocab tree leaf word ID is repeated");
+      }
+      has_word[node.word_id] = true;
+    }
+    for (const std::size_t child : node.children) {
+      if (has_parent[child]) {
+        throw std::invalid_argument("vocab tree node has multiple parents");
+      }
+      has_parent[child] = true;
     }
   }
-  if (tree.nodes.empty() || tree.NumVisualWords() != word_count) {
-    throw std::invalid_argument("vocab tree metadata is inconsistent");
+  // A root with no parent and at most one parent per child cannot reach a cycle.
+  std::vector<std::size_t> reachable{0};
+  for (std::size_t i = 0; i < reachable.size(); ++i) {
+    const auto& children = tree.nodes[reachable[i]].children;
+    reachable.insert(reachable.end(), children.begin(), children.end());
+  }
+  if (reachable.size() != node_count) {
+    throw std::invalid_argument("vocab tree contains unreachable nodes");
   }
   return tree;
 }

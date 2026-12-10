@@ -30,6 +30,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -43,6 +44,7 @@
 #include "colite/core/point2d.h"
 #include "colite/core/point3d.h"
 #include "colite/core/reconstruction.h"
+#include "colite/io/image_reader.h"
 #include "colite/io/sfm_workspace.h"
 #include "colite/mvs/dense_cloud.h"
 #include "colite/mvs/dense_map.h"
@@ -108,15 +110,20 @@ std::string PhotometricCacheKey(const ReconMvsControllerOptions& options,
   PHOTO_OPTION(patch_match_max_num_aggregated_costs);
   PHOTO_OPTION(patch_match_propagation_schedule);
   PHOTO_OPTION(patch_match_checkerboard_rounds);
-  PHOTO_OPTION(patch_match_geometric_refinement_iterations);
   PHOTO_OPTION(refine_normals_from_depth);
   PHOTO_OPTION(normal_refinement_max_relative_depth_difference);
-  PHOTO_OPTION(filter_photometric_max_cost);
-  PHOTO_OPTION(patch_match_filter);
-  PHOTO_OPTION(patch_match_filter_min_ncc);
-  PHOTO_OPTION(patch_match_filter_min_triangulation_angle_degrees);
-  PHOTO_OPTION(patch_match_filter_min_num_consistent);
-  PHOTO_OPTION(patch_match_filter_geom_consistency_max_cost);
+  // The initial pass is unfiltered when geometric refinement will run.
+  // Refinement-only changes must not invalidate those initial maps.
+  if (options.patch_match_geometric_refinement_iterations == 0) {
+    if (options.filter_photometric_max_cost >= 0.0F) {
+      PHOTO_OPTION(filter_photometric_max_cost);
+    }
+    if (options.patch_match_filter) {
+      PHOTO_OPTION(patch_match_filter_min_ncc);
+      PHOTO_OPTION(patch_match_filter_min_triangulation_angle_degrees);
+      PHOTO_OPTION(patch_match_filter_min_num_consistent);
+    }
+  }
 #undef PHOTO_OPTION
   std::vector<std::pair<std::string, std::string>> entries{
       {"implementation", mvs::kPatchMatchImplementationVersion},
@@ -142,8 +149,9 @@ std::string PhotometricCacheKey(const ReconMvsControllerOptions& options,
   for (const ImageId id : required) {
     const auto& image = reconstruction.GetImage(id);
     const auto& camera = reconstruction.GetCamera(image.camera_id);
-    const auto path = image.file_path.empty() ? options.image_path / image.name
-                                             : std::filesystem::path(image.file_path);
+    const auto path = image.file_path.empty()
+                          ? options.image_path / std::filesystem::u8path(image.name)
+                          : std::filesystem::u8path(image.file_path);
     std::ostringstream state;
     state.imbue(std::locale::classic());
     state << std::setprecision(std::numeric_limits<double>::max_digits10)
@@ -153,7 +161,7 @@ std::string PhotometricCacheKey(const ReconMvsControllerOptions& options,
       state << '\n' << image.cam_from_world->q_cw.coeffs().transpose()
             << '\n' << image.cam_from_world->t_cw.transpose();
     }
-    state << '\n' << path.lexically_normal().generic_string() << '\n'
+    state << '\n' << path.lexically_normal().generic_u8string() << '\n'
           << std::filesystem::file_size(path) << ' '
           << std::filesystem::last_write_time(path).time_since_epoch().count();
     entries.emplace_back("view", state.str());
@@ -177,7 +185,7 @@ std::string PhotometricMapsFingerprint(const std::filesystem::path& output,
         metadata = std::to_string(std::filesystem::file_size(path)) + ":" +
             std::to_string(std::filesystem::last_write_time(path).time_since_epoch().count());
       }
-      entries.emplace_back(relative.generic_string(), std::move(metadata));
+      entries.emplace_back(relative.generic_u8string(), std::move(metadata));
     }
   }
   return StableConfigHash(entries);
@@ -198,12 +206,12 @@ void WritePhotometricCache(const std::filesystem::path& path,
                            const std::string& key, bool complete,
                            const std::string& maps = "-") {
   std::filesystem::create_directories(path.parent_path());
-  const std::filesystem::path temporary = path.string() + ".tmp";
+  const std::filesystem::path temporary = path.u8string() + ".tmp";
   std::ofstream file(temporary);
   file << "COLITE_PHOTOMETRIC_CACHE 1\n"
        << (complete ? "complete" : "running") << '\n' << key << '\n' << maps << '\n';
   file.close();
-  if (!file) throw std::runtime_error("Failed to write photometric cache: " + path.string());
+  if (!file) throw std::runtime_error("Failed to write photometric cache: " + path.u8string());
   std::error_code error;
   std::filesystem::rename(temporary, path, error);
   if (error) {
@@ -240,15 +248,16 @@ std::size_t UndistortWorkspaceImages(
   std::set<std::filesystem::path> destinations;
   for (const ImageId id : reconstruction->RegisteredImageIds()) {
     const Image& image = reconstruction->GetImage(id);
-    const auto destination = (image_output / image.name).lexically_normal();
+    const auto relative = std::filesystem::u8path(image.name);
+    const auto destination = (image_output / relative).lexically_normal();
     if (!destinations.insert(destination).second) {
-      throw std::invalid_argument("Duplicate output image: " + destination.string());
+      throw std::invalid_argument("Duplicate output image: " + destination.u8string());
     }
     std::filesystem::create_directories(destination.parent_path());
     camera_jobs[image.camera_id].push_back(jobs.size());
     jobs.push_back({id, image.file_path.empty()
-                            ? cli_options.image_path / image.name
-                            : std::filesystem::path(image.file_path),
+                            ? cli_options.image_path / relative
+                            : std::filesystem::u8path(image.file_path),
                     destination});
   }
 
@@ -256,48 +265,74 @@ std::size_t UndistortWorkspaceImages(
   const auto elapsed = [](ControllerClock::time_point start) {
     return std::chrono::duration<double>(ControllerClock::now() - start).count();
   };
-  std::size_t max_workers = 0;
+  using CameraGeometry = std::tuple<CameraModelId, std::uint32_t, std::uint32_t,
+                                    std::vector<double>>;
+  struct UndistortionGroup {
+    std::vector<CameraId> camera_ids;
+    std::vector<std::size_t> indices;
+    Camera target_camera;
+    double camera_setup_seconds = 0.0;
+  };
+  std::map<CameraGeometry, UndistortionGroup> groups;
   for (const auto& [camera_id, indices] : camera_jobs) {
-    const Camera& source_camera = original_cameras.at(camera_id);
+    const Camera& camera = original_cameras.at(camera_id);
+    auto& group = groups[{camera.model_id, camera.width, camera.height, camera.params}];
+    group.camera_ids.push_back(camera_id);
+    group.indices.insert(group.indices.end(), indices.begin(), indices.end());
+  }
+
+  constexpr double kWorkerImageBudget = 768.0 * 1024 * 1024;
+  const std::size_t thread_budget = std::max<std::size_t>(1, cli_options.num_threads);
+  const auto decode = [&](ImageJob& job) {
+    const auto started = ControllerClock::now();
+    cv::Mat image = ReadImageWithExifOrientation(job.source, cv::IMREAD_COLOR);
+    if (image.empty()) {
+      throw std::runtime_error("Failed to read image for undistortion: " +
+                               job.source.u8string());
+    }
+    job.seconds[0] = elapsed(started);
+    return image;
+  };
+  const auto warp = [&](ImageJob& job, cv::Mat image,
+                        const mvs::ImageUndistorter& undistorter,
+                        cv::Size expected_size) {
+    const auto started = ControllerClock::now();
+    if (image.size() != expected_size) {
+      cv::resize(image, image, expected_size, 0.0, 0.0, cv::INTER_AREA);
+    }
+    cv::Mat warped = undistorter.Warp(image);
+    job.seconds[1] = elapsed(started);
+    job.valid_pixel_ratio = undistorter.ValidPixelRatio();
+    return warped;
+  };
+  const auto encode = [&](ImageJob& job, const cv::Mat& warped) {
+    const auto started = ControllerClock::now();
+    if (!WriteImageFile(job.destination, warped)) {
+      throw std::runtime_error("Failed to write undistorted image: " +
+                               job.destination.u8string());
+    }
+    job.seconds[2] = elapsed(started);
+  };
+  const auto process_group = [&](UndistortionGroup& group, std::size_t worker_limit) {
+    const auto& indices = group.indices;
+    const Camera& source_camera = original_cameras.at(group.camera_ids.front());
+    const auto camera_setup_start = ControllerClock::now();
     const mvs::ImageUndistorter undistorter(source_camera, options);
-    const Camera& target_camera = undistorter.OutputCamera();
+    group.camera_setup_seconds = elapsed(camera_setup_start);
+    group.target_camera = undistorter.OutputCamera();
     const cv::Size expected_size(static_cast<int>(source_camera.width),
                                  static_cast<int>(source_camera.height));
-    // Keep one camera's map resident. Estimate per-worker image/scratch
-    // buffers from the model dimensions before dispatching decode and warp.
-    constexpr double kWorkerImageBudget = 768.0 * 1024 * 1024;
     const double source_pixels =
         static_cast<double>(source_camera.width) * source_camera.height;
     const double target_pixels =
-        static_cast<double>(target_camera.width) * target_camera.height;
+        static_cast<double>(group.target_camera.width) * group.target_camera.height;
     const double bytes_per_worker = 4.0 * (2 * source_pixels + target_pixels);
     const auto memory_workers = static_cast<std::size_t>(
         std::max(1.0, std::floor(kWorkerImageBudget / bytes_per_worker)));
-    const auto workers = std::min({std::max<std::size_t>(1, cli_options.num_threads),
-                                   indices.size(), memory_workers});
-    max_workers = std::max(max_workers, workers);
+    const auto workers = std::min({worker_limit, indices.size(), memory_workers});
     const auto process_image = [&](std::size_t index) {
       auto& job = jobs[index];
-      auto started = ControllerClock::now();
-      cv::Mat image = cv::imread(job.source.string(), cv::IMREAD_COLOR);
-      if (image.empty()) {
-        throw std::runtime_error("Failed to read image for undistortion: " +
-                                 job.source.string());
-      }
-      job.seconds[0] = elapsed(started);
-      started = ControllerClock::now();
-      if (image.size() != expected_size) {
-        cv::resize(image, image, expected_size, 0.0, 0.0, cv::INTER_AREA);
-      }
-      const cv::Mat warped = undistorter.Warp(image);
-      job.seconds[1] = elapsed(started);
-      started = ControllerClock::now();
-      if (!cv::imwrite(job.destination.string(), warped)) {
-        throw std::runtime_error("Failed to write undistorted image: " +
-                                 job.destination.string());
-      }
-      job.seconds[2] = elapsed(started);
-      job.valid_pixel_ratio = undistorter.ValidPixelRatio();
+      encode(job, warp(job, decode(job), undistorter, expected_size));
     };
     if (workers == 1) {
       for (const auto index : indices) process_image(index);
@@ -311,7 +346,90 @@ std::size_t UndistortWorkspaceImages(
         }
       }, static_cast<double>(workers));
     }
-    reconstruction->GetCamera(camera_id) = target_camera;
+    return workers;
+  };
+
+  // Keep one camera's map resident even in a batch. A strong reduction can
+  // allocate maps and remap scratch at source resolution.
+  const auto estimate_batch_bytes = [&](const Camera& camera) {
+    const auto scale = std::ldexp(std::max(1.0, options.max_scale),
+                                  -static_cast<int>(options.resolution_level));
+    double target_width = std::max(1.0, std::ceil(camera.width * scale));
+    double target_height = std::max(1.0, std::ceil(camera.height * scale));
+    if (options.max_image_size > 0) {
+      target_width = std::min(target_width, static_cast<double>(options.max_image_size));
+      target_height = std::min(target_height, static_cast<double>(options.max_image_size));
+    }
+    const double source_pixels = static_cast<double>(camera.width) * camera.height;
+    const double target_pixels = target_width * target_height;
+    const double warp_pixels = std::max(source_pixels, target_pixels);
+    const double map_bytes = GetCameraModelSpec(camera.model_id).distortion_idxs.empty()
+                                 ? 0.0 : 9.0 * warp_pixels;
+    return std::pair{8.0 * warp_pixels,
+                     map_bytes + 4.0 * (source_pixels + warp_pixels + target_pixels)};
+  };
+  std::size_t max_workers = 0;
+  std::size_t max_codec_batch = 0;
+  std::vector<UndistortionGroup*> batch;
+  batch.reserve(std::min(thread_budget, groups.size()));
+  for (auto it = groups.begin(); it != groups.end();) {
+    if (thread_budget == 1 || it->second.indices.size() != 1) {
+      max_workers = std::max(max_workers, process_group(it->second, thread_budget));
+      ++it;
+      continue;
+    }
+    batch.clear();
+    double image_bytes = 0.0;
+    double scratch_bytes = 0.0;
+    while (it != groups.end() && it->second.indices.size() == 1 &&
+           batch.size() < thread_budget) {
+      const auto [image, scratch] =
+          estimate_batch_bytes(original_cameras.at(it->second.camera_ids.front()));
+      const double peak_scratch = std::max(scratch_bytes, scratch);
+      if (!batch.empty() && image_bytes + image + peak_scratch > kWorkerImageBudget) break;
+      batch.push_back(&it->second);
+      image_bytes += image;
+      scratch_bytes = peak_scratch;
+      ++it;
+    }
+    max_workers = std::max(max_workers, batch.size());
+    if (batch.size() == 1) {
+      process_group(*batch.front(), 1);
+      continue;
+    }
+    max_codec_batch = std::max(max_codec_batch, batch.size());
+    std::vector<cv::Mat> images(batch.size());
+    const auto codec_jobs = [&](const auto& operation) {
+      cv::parallel_for_(cv::Range(0, static_cast<int>(batch.size())),
+                        [&](const cv::Range& range) {
+        for (int i = range.start; i < range.end; ++i) {
+          operation(jobs[batch[i]->indices.front()], images[i]);
+        }
+      }, static_cast<double>(batch.size()));
+    };
+    codec_jobs([&](ImageJob& job, cv::Mat& image) { image = decode(job); });
+    for (std::size_t i = 0; i < batch.size(); ++i) {
+      auto& group = *batch[i];
+      const Camera& camera = original_cameras.at(group.camera_ids.front());
+      const auto started = ControllerClock::now();
+      const mvs::ImageUndistorter undistorter(camera, options);
+      group.camera_setup_seconds = elapsed(started);
+      group.target_camera = undistorter.OutputCamera();
+      images[i] = warp(jobs[group.indices.front()], std::move(images[i]),
+                       undistorter, cv::Size(camera.width, camera.height));
+    }
+    codec_jobs([&](ImageJob& job, const cv::Mat& image) { encode(job, image); });
+  }
+  double camera_setup_seconds = 0.0;
+  for (const auto& entry : groups) {
+    const auto& group = entry.second;
+    camera_setup_seconds += group.camera_setup_seconds;
+    for (const CameraId camera_id : group.camera_ids) {
+      Camera camera = group.target_camera;
+      camera.id = camera_id;
+      camera.has_prior_focal_length = original_cameras.at(camera_id).has_prior_focal_length;
+      reconstruction->GetCamera(camera_id) = std::move(camera);
+    }
   }
 
   const double image_wall_seconds = elapsed(image_stage_start);
@@ -321,7 +439,7 @@ std::size_t UndistortWorkspaceImages(
     Image& image = reconstruction->GetImage(job.id);
     const Camera& camera = reconstruction->GetCamera(image.camera_id);
     const Camera& original_camera = original_cameras.at(image.camera_id);
-    image.file_path = job.destination.string();
+    image.file_path = job.destination.u8string();
     diagnostics << image.id << '\t' << image.name << '\t' << camera.width
                 << '\t' << camera.height << '\t' << std::setprecision(17)
                 << job.valid_pixel_ratio << '\n';
@@ -352,6 +470,10 @@ std::size_t UndistortWorkspaceImages(
   }
   if (!patch_match || !fusion) throw std::runtime_error("Failed to write stereo workspace configuration");
   LOG(INFO) << "Undistortion: max_image_workers=" << max_workers
+            << " max_codec_batch=" << max_codec_batch
+            << " cameras=" << camera_jobs.size()
+            << " unique_camera_geometries=" << groups.size()
+            << " camera_setup_seconds=" << camera_setup_seconds
             << " image_wall_seconds=" << image_wall_seconds
             << " decode_worker_seconds=" << worker_seconds[0]
             << " warp_worker_seconds=" << worker_seconds[1]
@@ -561,12 +683,12 @@ std::size_t InitializePatchMatchMapsForWorkspace(
     const mvs::PatchMatchMaps maps =
         mvs::InitializePatchMatchMaps(image, image_summary.sparse_depth_map,
                                       init_options);
-    const std::string file_name = image.name + ".init.bin";
+    const auto file_name = std::filesystem::u8path(image.name + ".init.bin");
     mvs::WriteDenseDepthMapColmapBinary(depth_dir / file_name, maps.depth_map);
     mvs::WriteNormalMapColmapBinary(normal_dir / file_name, maps.normal_map);
     if (cli_options.write_debug_maps) {
-      mvs::WriteDenseDepthMapText(depth_dir / (image.name + ".init.txt"), maps.depth_map);
-      mvs::WriteNormalMapText(normal_dir / (image.name + ".init.txt"), maps.normal_map);
+      mvs::WriteDenseDepthMapText(depth_dir / std::filesystem::u8path(image.name + ".init.txt"), maps.depth_map);
+      mvs::WriteNormalMapText(normal_dir / std::filesystem::u8path(image.name + ".init.txt"), maps.normal_map);
     }
     ++num_initialized;
   }
@@ -619,7 +741,7 @@ std::vector<mvs::MeshTextureView> LoadMeshTextureViews(
     const Image& reconstruction_image =
         reconstruction.GetImage(geometry.image_id);
     texture_views.push_back(mvs::ReadMeshTextureView(
-        geometry, image_path / reconstruction_image.name));
+        geometry, image_path / std::filesystem::u8path(reconstruction_image.name)));
   }
   return texture_views;
 }
@@ -637,7 +759,7 @@ void RunSurfaceSteps(
     const std::vector<ImageId>& model_order) {
   const auto dense = output_path / "dense";
   const auto fused = FusedCloudPath(output_path, options);
-  const auto visibility = std::filesystem::path(fused.string() + ".vis");
+  const auto visibility = std::filesystem::path(fused.u8string() + ".vis");
   std::vector<mvs::PatchMatchView> views;
   for (const auto id : model_order) {
     const auto& camera = reconstruction.GetCamera(reconstruction.GetImage(id).camera_id);
@@ -716,6 +838,9 @@ std::string FormatDistributionValue(double value) {
 }
 
 double Percentile(std::vector<float> values, double q) {
+  values.erase(std::remove_if(values.begin(), values.end(),
+                              [](float value) { return !std::isfinite(value); }),
+               values.end());
   if (values.empty()) {
     return std::numeric_limits<double>::quiet_NaN();
   }
@@ -732,8 +857,10 @@ double Percentile(std::vector<float> values, double q) {
          static_cast<double>(values[upper_idx]) * alpha;
 }
 
-std::string DenseMapFileName(const std::string& image_name, bool geometric) {
-  return image_name + (geometric ? ".geometric.bin" : ".photometric.bin");
+std::filesystem::path DenseMapFileName(const std::string& image_name,
+                                       bool geometric) {
+  return std::filesystem::u8path(
+      image_name + (geometric ? ".geometric.bin" : ".photometric.bin"));
 }
 
 struct FusionMapInput {
@@ -745,7 +872,7 @@ struct FusionMapInput {
 FusionMapInput ResolveFusionMapInput(const std::filesystem::path& root,
                                      const std::string& name,
                                      const ReconMvsControllerOptions& options) {
-  const std::string colmap_name = DenseMapFileName(name, options.fusion_input_type == "geometric");
+  const auto colmap_name = DenseMapFileName(name, options.fusion_input_type == "geometric");
   const auto depth = root / "stereo/depth_maps" / colmap_name;
   const auto normal = root / "stereo/normal_maps" / colmap_name;
   return {depth, normal, true};
@@ -835,7 +962,8 @@ bool PersistFinalPatchMatchGraph(const std::filesystem::path& output,
                                 mvs::PatchMatchStereoResult* result) {
   if (!result->filter_graph) return false;
   mvs::WriteConsistencyGraphBinary(
-      output / "stereo" / ".colite_refinement" / (image_name + ".graph.bin"),
+      output / "stereo" / ".colite_refinement" /
+          std::filesystem::u8path(image_name + ".graph.bin"),
       *result->filter_graph);
   result->filter_graph.reset();
   return true;
@@ -983,13 +1111,13 @@ std::string TrimConfigLine(const std::string& value) {
 
 std::vector<std::string> ReadWorkspaceConfig(const std::filesystem::path& path) {
   std::ifstream file(path);
-  if (!file) throw std::runtime_error("Failed to read stereo configuration: " + path.string());
+  if (!file) throw std::runtime_error("Failed to read stereo configuration: " + path.u8string());
   std::vector<std::string> lines;
   for (std::string line; std::getline(file, line);) {
     line = TrimConfigLine(line);
     if (!line.empty() && line.front() != '#') lines.push_back(std::move(line));
   }
-  if (!file.eof()) throw std::runtime_error("Failed to read stereo configuration: " + path.string());
+  if (!file.eof()) throw std::runtime_error("Failed to read stereo configuration: " + path.u8string());
   return lines;
 }
 
@@ -1021,7 +1149,7 @@ void ApplyPatchMatchConfig(const Reconstruction& reconstruction,
       options.patch_match_config_path.empty()) return;
   const auto lines = ReadWorkspaceConfig(path);
   if (lines.empty() || lines.size() % 2 != 0) {
-    throw std::invalid_argument("PatchMatch configuration requires reference/source line pairs: " + path.string());
+    throw std::invalid_argument("PatchMatch configuration requires reference/source line pairs: " + path.u8string());
   }
   const auto names = RegisteredImageNames(reconstruction);
   std::unordered_map<ImageId, const mvs::ImageMvsSummary*> entries;
@@ -1408,7 +1536,7 @@ std::filesystem::path RefinementSideMapPath(
     const std::filesystem::path& output, const std::string& image_name,
     const char* kind) {
   return output / "stereo" / ".colite_refinement" /
-         (image_name + "." + kind + ".bin");
+         std::filesystem::u8path(image_name + "." + kind + ".bin");
 }
 
 PatchMatchRefinementResult RunPatchMatchRefinementJob(
@@ -1593,7 +1721,7 @@ void WriteFusedPointCloudPly(const std::filesystem::path& path,
   std::ofstream file(path, std::ios::binary);
   if (!file) {
     throw std::runtime_error("Failed to write fused point cloud: " +
-                             path.string());
+                             path.u8string());
   }
 
   file << "ply\n"
@@ -1624,7 +1752,7 @@ void WriteFusedPointCloudPly(const std::filesystem::path& path,
                static_cast<std::streamsize>(3 * sizeof(std::uint8_t)));
     if (!file) {
       throw std::runtime_error("Failed while writing fused point cloud: " +
-                               path.string());
+                               path.u8string());
     }
   }
 }
@@ -1636,7 +1764,7 @@ void WriteDenseCloudFilterStats(
   std::ofstream file(path);
   if (!file) {
     throw std::runtime_error("Failed to write dense cloud filter stats: " +
-                             path.string());
+                             path.u8string());
   }
 
   file << "num_input_points " << stats.num_input_points << "\n"
@@ -1655,7 +1783,7 @@ void WriteFusionTracksDiagnostics(
   std::ofstream file(path);
   if (!file) {
     throw std::runtime_error("Failed to write fusion tracks diagnostics: " +
-                             path.string());
+                             path.u8string());
   }
 
   file << "point_idx\tseed_image_id\tseed_row\tseed_col"
@@ -1682,7 +1810,7 @@ void WriteFusionImagePairsDiagnostics(
   std::ofstream file(path);
   if (!file) {
     throw std::runtime_error("Failed to write fusion image pair diagnostics: " +
-                             path.string());
+                             path.u8string());
   }
 
   file << "reference_image_id\tsource_image_id\tnum_candidates\tnum_accepted"
@@ -1716,7 +1844,7 @@ void WriteFusionTrackLengthHistogram(
   std::ofstream file(path);
   if (!file) {
     throw std::runtime_error("Failed to write fusion track length histogram: " +
-                             path.string());
+                             path.u8string());
   }
 
   std::map<std::size_t, std::size_t> histogram;
@@ -1781,7 +1909,7 @@ void WriteFusionErrorDistribution(
   std::ofstream file(path);
   if (!file) {
     throw std::runtime_error("Failed to write fusion error distribution: " +
-                             path.string());
+                             path.u8string());
   }
 
   constexpr double kInf = std::numeric_limits<double>::infinity();
@@ -1996,12 +2124,13 @@ std::size_t RunPatchMatchForWorkspace(
   std::vector<ImageId> external_source_ids;
   std::unordered_map<ImageId, std::size_t> external_source_indices;
   if (run_geometric_refinement) {
-    for (const auto& result : results) {
+    for (auto& result : results) {
+      // Refinement must start from the same normals on cold and resumed runs.
+      // The public photometric maps use normals facing the reference camera.
+      mvs::OrientNormalMapTowardsCamera(result.view, &result.result.normal_map);
       if (!result.reused_photometric) {
-        auto normal = result.result.normal_map;
-        mvs::OrientNormalMapTowardsCamera(result.view, &normal);
         WriteDenseMaps(output_path, result.image.name, false, result.result.depth_map,
-                       normal, result.result.cost_map, cli_options);
+                       result.result.normal_map, result.result.cost_map, cli_options);
       }
       const auto graph = output_path / "stereo/consistency_graphs" / DenseMapFileName(result.image.name, false);
       if (cli_options.patch_match_write_consistency_graph &&
@@ -2242,7 +2371,8 @@ std::size_t RunPatchMatchForWorkspace(
                     result.view, source_views, result.result.depth_map,
                     source_depth_maps, geometric_options);
             mvs::WriteConsistencyGraphBinary(
-                consistency_dir / (result.image.name + ".graph.bin"), graph);
+                consistency_dir /
+                    std::filesystem::u8path(result.image.name + ".graph.bin"), graph);
           }));
     }
     while (!graph_futures.empty()) {
@@ -2287,7 +2417,8 @@ std::size_t RunPatchMatchForWorkspace(
                   RefinementSideMapPath(output_path, result.image.name, "cost"));
             }
             mvs::ConsistencyGraph graph = mvs::ReadConsistencyGraphBinary(
-                consistency_dir / (result.image.name + ".graph.bin"));
+                consistency_dir /
+                    std::filesystem::u8path(result.image.name + ".graph.bin"));
             result.geometric_consistent_pixels =
                 graph.NumConsistentPixels(1);
             if (cli_options
@@ -2443,7 +2574,8 @@ std::size_t RunPatchMatchForWorkspace(
     const auto public_graph = output_path / "stereo/consistency_graphs" /
         DenseMapFileName(result.image.name, run_geometric_refinement);
     if (cli_options.patch_match_write_consistency_graph) {
-      const auto private_graph = consistency_dir / (result.image.name + ".graph.bin");
+      const auto private_graph = consistency_dir /
+                    std::filesystem::u8path(result.image.name + ".graph.bin");
       const auto graph = std::filesystem::exists(private_graph)
           ? mvs::ReadConsistencyGraphBinary(private_graph)
           : mvs::ConsistencyGraph(output_depth_map.Width(), output_depth_map.Height());
@@ -2762,7 +2894,7 @@ mvs::StereoFusionSummary FusePersistedStereoMaps(
   fusion_views.reserve(image_summaries.size());
   for (const mvs::ImageMvsSummary* image_summary : image_summaries) {
     if (use_config && !configured_images.count(image_summary->image_id)) continue;
-    const mvs::MvsImage image = workspace.GetImage(image_summary->image_id);
+    const Image& image = reconstruction.GetImage(image_summary->image_id);
     const auto input = ResolveFusionMapInput(output_path, image.name, cli_options);
     const bool has_depth = std::filesystem::exists(input.depth);
     const bool has_normal = std::filesystem::exists(input.normal);
@@ -2779,8 +2911,9 @@ mvs::StereoFusionSummary FusePersistedStereoMaps(
     const auto [map_width, map_height] = mvs::ReadDenseDepthMapSize(input.depth, input.binary);
     // COLMAP caps oversized maps at the working model dimensions, while
     // retaining smaller maps and their independently scaled intrinsics.
+    const cv::Size image_size = workspace.WorkingImageSize(image.id);
     const auto [width, height] = mvs::DenseMapDownsizeShape(
-        map_width, map_height, image.Width(), image.Height());
+        map_width, map_height, image_size.width, image_size.height);
     map_inputs.push_back(input);
     map_shapes.emplace_back(width, height);
     fusion_views.push_back(MakePatchMatchView(
@@ -2968,7 +3101,7 @@ mvs::StereoFusionSummary FusePersistedStereoMaps(
   const auto output_start = ControllerClock::now();
   std::filesystem::create_directories(output_path / "dense");
   const auto fused_path = FusedCloudPath(output_path, cli_options);
-  const auto visibility_path = std::filesystem::path(fused_path.string() + ".vis");
+  const auto visibility_path = std::filesystem::path(fused_path.u8string() + ".vis");
   WriteFusedPointCloudPly(fused_path, fusion.points);
   if (!fusion.points_visibility_masks.empty()) {
     mvs::WritePointsVisibilityColmapBinary(
@@ -3116,19 +3249,22 @@ int ReconMvsController::Run(std::ostream& out) const {
       cli_options.patch_match_geometric_refinement_iterations == 0) {
     cli_options.patch_match_geometric_refinement_iterations = cli_options.patch_match_iterations;
   }
+  if (cli_options.num_threads == 0) {
+    cli_options.num_threads = std::max(1U, std::thread::hardware_concurrency());
+  }
+  // OpenCV exposes a process-wide setting. Keep nested phase budgets while
+  // serializing MVS calls that would otherwise change or restore it in parallel.
+  static std::recursive_mutex opencv_thread_mutex;
   struct ThreadScope {
-    int previous = parallel::getNumThreads();
+    std::lock_guard<std::recursive_mutex> lock{opencv_thread_mutex};
     int previous_cv = cv::getNumThreads();
-    explicit ThreadScope(std::size_t requested) {
-      const int count = static_cast<int>(std::min<std::size_t>(
-          requested, std::numeric_limits<int>::max()));
-      parallel::setNumThreads(count);
-      cv::setNumThreads(count);
+    parallel::ScopedNumThreads budget;
+    explicit ThreadScope(std::size_t requested)
+        : budget(static_cast<int>(std::min<std::size_t>(
+              requested, std::numeric_limits<int>::max()))) {
+      cv::setNumThreads(parallel::getNumThreads());
     }
-    ~ThreadScope() {
-      parallel::setNumThreads(previous);
-      cv::setNumThreads(previous_cv);
-    }
+    ~ThreadScope() { cv::setNumThreads(previous_cv); }
   } thread_scope(cli_options.num_threads);
   const auto phase_options = [&](int threads, int max_size) {
     ReconMvsControllerOptions phase = cli_options;
@@ -3140,9 +3276,9 @@ int ReconMvsController::Run(std::ostream& out) const {
     if (max_size != 0) phase.max_image_size = max_size;
     return phase;
   };
-  LOG(INFO) << "MVS pipeline: model_path=" << cli_options.model_path.string()
-            << " image_path=" << cli_options.image_path.string()
-            << " output_path=" << cli_options.output_path.string()
+  LOG(INFO) << "MVS pipeline: model_path=" << cli_options.model_path.u8string()
+            << " image_path=" << cli_options.image_path.u8string()
+            << " output_path=" << cli_options.output_path.u8string()
             << " undistort=" << (cli_options.image_undistorter ? 1 : 0)
             << " patch_match=" << (cli_options.run_patch_match ? 1 : 0)
             << " fusion=" << (cli_options.fuse_stereo ? 1 : 0)
@@ -3324,7 +3460,7 @@ int ReconMvsController::Run(std::ostream& out) const {
       << "Fusion tracks: " << fusion_summary.num_fusion_tracks << "\n"
       << "Fused observations: "
       << fusion_summary.num_fused_observations << "\n"
-      << "Output: " << output_path.string() << "\n";
+      << "Output: " << output_path.u8string() << "\n";
   LOG(INFO) << "MVS complete: success=" << (summary.success ? 1 : 0)
             << " images=" << summary.num_images
             << " patch_match_images=" << num_patch_match_images

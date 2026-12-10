@@ -63,6 +63,7 @@ struct PairJob {
   GuidedDescriptorMatchingStats guided_stats;
   bool usable = false, checked = false, attempted = false, improved = false;
   double matching_seconds = 0.0, geometry_seconds = 0.0, guided_seconds = 0.0;
+  double guided_verification_seconds = 0.0;
 };
 
 }  // namespace
@@ -79,6 +80,11 @@ SiftMatchingPipelineSummary RunSiftMatchingPipeline(
   const auto started = Clock::now();
   std::map<ImageId, std::size_t> image_order;
   for (std::size_t i = 0; i < image_ids.size(); ++i) image_order.emplace(image_ids[i], i);
+  const auto image_distance = [&](const ImagePair& pair) {
+    const auto first = image_order.at(pair.image_id1);
+    const auto second = image_order.at(pair.image_id2);
+    return first > second ? first - second : second - first;
+  };
   for (const auto& pair : pairs) {
     for (ImageId id : {pair.image_id1, pair.image_id2}) {
       if (!image_order.count(id) || !cameras_by_image.count(id) ||
@@ -132,10 +138,9 @@ SiftMatchingPipelineSummary RunSiftMatchingPipeline(
               if (!inserted) throw std::invalid_argument("Duplicate SIFT pipeline pair");
               job.geometry = &it->second;
             }
-            const auto distance = pair.image_id2 > pair.image_id1
-                ? pair.image_id2 - pair.image_id1 : pair.image_id1 - pair.image_id2;
             job.checked = options.guided_matching &&
-                (options.guided.nearby_image_window == 0 || distance <= options.guided.nearby_image_window);
+                (options.guided.nearby_image_window == 0 ||
+                 image_distance(pair) <= options.guided.nearby_image_window);
             if (job.checked && job.usable && HasGuidedMatchingModel(*job.geometry)) guided_queue.Push(index);
             else progress.Advance();
           }
@@ -151,30 +156,32 @@ SiftMatchingPipelineSummary RunSiftMatchingPipeline(
           auto& job = jobs[index];
           const auto& pair = pairs[index];
           const auto begin = Clock::now();
+          const auto& camera1 = cameras_by_image.at(pair.image_id1);
+          const auto& camera2 = cameras_by_image.at(pair.image_id2);
+          const auto& features1 = *FindFeatures(read_only_graph, pair.image_id1);
+          const auto& features2 = *FindFeatures(read_only_graph, pair.image_id2);
           auto matches = MatchPreparedFeaturePairGuided(
-              cameras_by_image.at(pair.image_id1), *FindFeatures(read_only_graph, pair.image_id1), *prepared.at(pair.image_id1),
-              cameras_by_image.at(pair.image_id2), *FindFeatures(read_only_graph, pair.image_id2), *prepared.at(pair.image_id2), *job.geometry,
+              camera1, features1, *prepared.at(pair.image_id1),
+              camera2, features2, *prepared.at(pair.image_id2), *job.geometry,
               options.guided.guided_matching.max_sampson_error_px,
               options.guided.relaxed_matching, &job.guided_stats);
-          job.guided_seconds = Elapsed(begin);
+          const auto verify_start = Clock::now();
           job.attempted = true;
+          job.improved = TryUpdateGuidedMatches(
+              camera1, features1, camera2, features2, options.guided.verification,
+              job.raw.size(), options.guided.min_inlier_gain, std::move(matches),
+              job.geometry);
+          job.guided_verification_seconds = Elapsed(verify_start);
+          job.guided_seconds = Elapsed(begin);
           progress.Advance();
-          const auto old_count = job.geometry->inlier_matches.size();
-          if (matches.size() < old_count + options.guided.min_inlier_gain) continue;
-          const double old_ratio = job.raw.empty() ? 0.0 : static_cast<double>(old_count) / job.raw.size();
-          const double new_ratio = matches.empty() ? 0.0 : 1.0;
-          if (new_ratio + 1e-12 < old_ratio) continue;
-          job.geometry->inlier_matches = std::move(matches);
-          job.improved = true;
         }
       } catch (...) { record_exception(); }
     });
     for (std::size_t index = 0; index < pairs.size() && !failed.load(); ++index) {
       auto matching = options.matching;
       const auto& pair = pairs[index];
-      const auto first = image_order.at(pair.image_id1), second = image_order.at(pair.image_id2);
-      const auto distance = first > second ? first - second : second - first;
-      if (options.nearby_image_window > 0 && distance <= options.nearby_image_window) {
+      if (options.nearby_image_window > 0 &&
+          image_distance(pair) <= options.nearby_image_window) {
         matching.max_ratio = options.nearby_max_ratio;
         matching.mutual_check = true;
       }
@@ -214,6 +221,7 @@ SiftMatchingPipelineSummary RunSiftMatchingPipeline(
     summary.guided.num_improved_pairs += job.improved;
     summary.guided.candidate_generation_work_seconds += job.guided_stats.candidate_generation_seconds;
     summary.guided.descriptor_search_work_seconds += job.guided_stats.descriptor_search_seconds;
+    summary.guided.geometry_verification_work_seconds += job.guided_verification_seconds;
   }
   summary.wall_seconds = Elapsed(started);
   return summary;

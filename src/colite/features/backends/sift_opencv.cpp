@@ -1,4 +1,5 @@
 ﻿#include "sift_opencv.hpp"
+#include "../../core/cpu_features.h"
 #include "colite/core/parallel.h"
 #include <cmath>
 #include <cstring>
@@ -200,6 +201,7 @@ void gaussianBlurScalar(float *__restrict dst, const float *__restrict src,
 }
 
 #if defined(COLITE_ENABLE_AVX2)
+COLITE_AVX2_FUNCTION
 void convolveRowAvx2(float *__restrict dstRow, const float *__restrict srcRow,
                      int w, int half, const std::vector<float> &kernel,
                      const __m256 *__restrict coeffs)
@@ -249,6 +251,34 @@ void convolveRowAvx2(float *__restrict dstRow, const float *__restrict srcRow,
         }
         dstRow[x] = (float)sum;
     }
+    _mm256_zeroupper();
+}
+
+COLITE_AVX2_FUNCTION
+void convolveColumnRowAvx2(float* dst, const float* buffer, int width, int height,
+                           int y, int half, const std::vector<float>& kernel,
+                           const __m256* coeffs)
+{
+    const bool interior = y >= half && y + half < height;
+    int x = 0;
+    for (; x + 8 <= width; x += 8) {
+        __m256 sum = _mm256_setzero_ps();
+        for (int k = -half; k <= half; k++) {
+            const int yy = interior ? y + k : reflect101(y + k, height);
+            const __m256 values = _mm256_loadu_ps(buffer + yy * width + x);
+            sum = _mm256_add_ps(sum, _mm256_mul_ps(values, coeffs[k + half]));
+        }
+        _mm256_storeu_ps(dst + x, sum);
+    }
+    for (; x < width; x++) {
+        double sum = 0.0;
+        for (int k = -half; k <= half; k++) {
+            const int yy = interior ? y + k : reflect101(y + k, height);
+            sum += (double)buffer[yy * width + x] * kernel[k + half];
+        }
+        dst[x] = (float)sum;
+    }
+    _mm256_zeroupper();
 }
 
 void gaussianBlurAvx2Banded(float *__restrict dst, const float *__restrict src,
@@ -282,31 +312,14 @@ void gaussianBlurAvx2Banded(float *__restrict dst, const float *__restrict src,
             }
 
             for (int y = y0; y < y1; y++) {
-                float *dstRow = dst + y * w;
-                const int center = y - firstY;
-                int x = 0;
-                for (; x + 8 <= w; x += 8) {
-                    __m256 vsum = _mm256_setzero_ps();
-                    for (int k = -half; k <= half; k++) {
-                        // bandTemp 只保留当前输出 band 需要的水平卷积行，
-                        // 垂直聚合时这些行在短时间内复用，减少整图 temp 的缓存压力。
-                        const float *row = bandTemp + (center + k) * w;
-                        __m256 v = _mm256_loadu_ps(row + x);
-                        vsum = _mm256_add_ps(vsum, _mm256_mul_ps(v, coeffs[k + half]));
-                    }
-                    _mm256_storeu_ps(dstRow + x, vsum);
-                }
-                for (; x < w; x++) {
-                    double sum = 0.0;
-                    for (int k = -half; k <= half; k++)
-                        sum += (double)bandTemp[(center + k) * w + x] * kernel[k + half];
-                    dstRow[x] = (float)sum;
-                }
+                convolveColumnRowAvx2(dst + y * w, bandTemp, w, tempRows,
+                                      y - firstY, half, kernel, coeffs);
             }
         }
     }, std::min(numBands, threadCount));
 }
 
+COLITE_AVX2_FUNCTION
 void gaussianBlurAvx2(float *__restrict dst, const float *__restrict src,
                       int w, int h, const std::vector<float> &kernel,
                       GaussianWorkspace &workspace)
@@ -341,26 +354,7 @@ void gaussianBlurAvx2(float *__restrict dst, const float *__restrict src,
 
     parallel::parallel_for_(parallel::Range(0, h), [&](const parallel::Range &rows) {
         for (int y = rows.start; y < rows.end; y++) {
-            float *dstRow = dst + y * w;
-            int x = 0;
-            for (; x + 8 <= w; x += 8) {
-                __m256 vsum = _mm256_setzero_ps();
-                for (int k = -half; k <= half; k++) {
-                    int yy = reflect101(y + k, h);
-                    // 垂直卷积按 x 连续 8 点并行，读取 row buffer，避免 gather。
-                    __m256 v = _mm256_loadu_ps(temp + yy * w + x);
-                    vsum = _mm256_add_ps(vsum, _mm256_mul_ps(v, coeffs[k + half]));
-                }
-                _mm256_storeu_ps(dstRow + x, vsum);
-            }
-            for (; x < w; x++) {
-                double sum = 0.0;
-                for (int k = -half; k <= half; k++) {
-                    int yy = reflect101(y + k, h);
-                    sum += (double)temp[yy * w + x] * kernel[k + half];
-                }
-                dstRow[x] = (float)sum;
-            }
+            convolveColumnRowAvx2(dst + y * w, temp, w, h, y, half, kernel, coeffs);
         }
     });
 
@@ -495,6 +489,7 @@ void subtractImagesScalar(const float *__restrict a, const float *__restrict b,
 }
 
 #if defined(COLITE_ENABLE_AVX2)
+COLITE_AVX2_FUNCTION
 void subtractImagesAvx2(const float *__restrict a, const float *__restrict b,
                         float *__restrict dst, int count)
 {
@@ -569,7 +564,7 @@ struct Image {
 };
 
 #if defined(COLITE_ENABLE_AVX2)
-inline __m256 fastAtan2DegreesAvx2(__m256 y, __m256 x)
+COLITE_AVX2_INLINE __m256 fastAtan2DegreesAvx2(__m256 y, __m256 x)
 {
     const __m256 signMask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
     const __m256 ax = _mm256_and_ps(x, signMask);
@@ -608,7 +603,8 @@ inline __m256 fastAtan2DegreesAvx2(__m256 y, __m256 x)
     return a;
 }
 
-inline void computeDescriptorGradients8(const Image &img, int c, int r,
+COLITE_AVX2_FUNCTION
+void computeDescriptorGradients8(const Image &img, int c, int r,
                                         float *__restrict magOut,
                                         float *__restrict angleOut)
 {
@@ -628,6 +624,7 @@ inline void computeDescriptorGradients8(const Image &img, int c, int r,
     const __m256 angle = fastAtan2DegreesAvx2(dy, dx);
     _mm256_storeu_ps(magOut, mag);
     _mm256_storeu_ps(angleOut, angle);
+    _mm256_zeroupper();
 }
 #endif
 
@@ -964,9 +961,11 @@ void calcSIFTDescriptor(const Image &img, float x, float y,
     float exp_scale = -1.f / (d * d * 0.5f);
     float hist_width = SIFT_DESCR_SCL_FCTR * scl;
     const float halfDescr = d * 0.5f - 0.5f;
-    int radius = (int)std::lround(hist_width * 1.4142135623730951f * (d + 1) * 0.5f);
+    const float window = hist_width * 1.4142135623730951f * (d + 1) * 0.5f;
     int w = img.width, h_img = img.height;
-    radius = std::min(radius, (int)std::sqrt((float)(w*w + h_img*h_img)));
+    const double limit = std::min(static_cast<double>(INT_MAX / 3),
+                                  std::floor(std::hypot(static_cast<double>(w), h_img)));
+    const int radius = static_cast<int>(std::lround(std::fmax(0.0, std::fmin(window, limit))));
 
     cos_t /= hist_width;
     sin_t /= hist_width;
@@ -1140,6 +1139,11 @@ void unpackOctave(const KeyPoint &kpt, int &octave, int &layer, float &scale)
 
 /* ===== Public API ===== */
 
+void Sift::setUseAvx2(bool enabled)
+{
+    useAvx2 = enabled && cpu_internal::Avx2FmaAvailable();
+}
+
 Sift Sift::create(int nfeatures, int nOctaveLayers,
                        double contrastThreshold, double edgeThreshold,
                        double sigma, bool enablePreciseUpscale, bool useAvx2)
@@ -1151,7 +1155,7 @@ Sift Sift::create(int nfeatures, int nOctaveLayers,
     sift.edgeThreshold = edgeThreshold;
     sift.sigma = sigma;
     sift.enablePreciseUpscale = enablePreciseUpscale;
-    sift.useAvx2 = useAvx2;
+    sift.setUseAvx2(useAvx2);
     return sift;
 }
 

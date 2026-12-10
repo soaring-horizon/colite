@@ -54,6 +54,7 @@ class Reconstruction {
   bool DeletePoint3D(Point3DId point3d_id);
 
   void RegisterImage(ImageId image_id);
+  // Removes the pose and its observations, including tracks left with one view.
   void DeregisterImage(ImageId image_id);
 
  private:

@@ -35,6 +35,7 @@
 #include "colite/features/aliked_extractor.h"
 #include "colite/features/sift_extractor.h"
 #include "colite/io/camera_prior.h"
+#include "colite/io/image_reader.h"
 #include "colite/sfm/global_bundle_adjuster.h"
 #include "colite/sfm/global_mapper.h"
 #include "colite/sfm/hierarchical_mapper.h"
@@ -87,24 +88,6 @@ void ReconSfmController::MatchAllImagePairs(
 }
 
 namespace {
-class ScopedParallelThreads {
- public:
-  explicit ScopedParallelThreads(const int num_threads)
-      : previous_num_threads_(parallel::getNumThreads()) {
-    parallel::setNumThreads(num_threads);
-  }
-
-  ~ScopedParallelThreads() {
-    parallel::setNumThreads(previous_num_threads_);
-  }
-
-  ScopedParallelThreads(const ScopedParallelThreads&) = delete;
-  ScopedParallelThreads& operator=(const ScopedParallelThreads&) = delete;
-
- private:
-  int previous_num_threads_;
-};
-
 std::optional<Eigen::Vector3d> SampleRgbBilinear(const cv::Mat& image_bgr,
                                                   double x,
                                                   double y) {
@@ -211,7 +194,8 @@ void ExtractPointColors(Reconstruction* reconstruction) {
             continue;
           }
           const cv::Mat pixels =
-              cv::imread(image.file_path, cv::IMREAD_COLOR);
+              ReadImageWithExifOrientation(std::filesystem::u8path(image.file_path),
+                                           cv::IMREAD_COLOR);
           if (pixels.empty()) {
             continue;
           }
@@ -948,14 +932,15 @@ std::vector<FeatureSet> ExtractFeaturesForImages(
   const SiftBackend resolved_backend = ResolveSiftBackend(options.feature_backend);
 #if defined(COLITE_ENABLE_SIFT_PARALLEL)
   // CPU 优化实现已在尺度层、行带和描述子阶段并行，外层单图调度避免嵌套并行。
-  const ScopedParallelThreads feature_thread_scope(
-      options.feature_extractor_type != FeatureExtractorType::kSift ||
-              resolved_backend == SiftBackend::kCudaSift ||
-              resolved_backend == SiftBackend::kCudaVlSift
-          ? 1
-          : num_threads);
+  const int inner_threads =
+      options.feature_extractor_type == FeatureExtractorType::kSift &&
+              resolved_backend != SiftBackend::kCudaSift &&
+              resolved_backend != SiftBackend::kCudaVlSift
+          ? num_threads
+          : 1;
   num_threads = 1;
 #else
+  const int inner_threads = 1;
   if (options.feature_extractor_type != FeatureExtractorType::kSift ||
       resolved_backend == SiftBackend::kCudaSift ||
       resolved_backend == SiftBackend::kCudaVlSift) {
@@ -971,6 +956,7 @@ std::vector<FeatureSet> ExtractFeaturesForImages(
   std::mutex exception_mutex;
 
   const auto worker = [&]() {
+    const parallel::ScopedNumThreads thread_budget(inner_threads);
     const ScopedAlikedThreadCache inference_cache_scope;
     while (true) {
       {
@@ -1055,7 +1041,7 @@ std::string ReconFeatureConfigHash(
       {"feature_backend", std::to_string(static_cast<int>(options.feature_backend))},
       {"execution", SfmFeatureExecutionKey(options.feature_execution)},
       {"max_num_features", std::to_string(options.max_num_features)},
-      {"aliked_model_path", options.aliked_model_path.generic_string()},
+      {"aliked_model_path", options.aliked_model_path.generic_u8string()},
       {"aliked_min_score", ConfigDouble(options.aliked_min_score)},
       {"aliked_max_image_size", std::to_string(options.aliked_max_image_size)},
       {"learned_execution_provider",
@@ -1068,11 +1054,8 @@ std::string ReconFeatureConfigHash(
       {"default_focal_factor", ConfigDouble(options.default_focal_length_factor)}};
   if (!options.aliked_model_path.empty() &&
       std::filesystem::exists(options.aliked_model_path)) {
-    entries.emplace_back("aliked_model_size", std::to_string(
-        std::filesystem::file_size(options.aliked_model_path)));
-    entries.emplace_back("aliked_model_mtime", std::to_string(
-        std::filesystem::last_write_time(options.aliked_model_path)
-            .time_since_epoch().count()));
+    entries.emplace_back("aliked_model_content",
+                         FileContentFingerprint(options.aliked_model_path));
   }
   for (std::size_t idx = 0; idx < options.camera_params.size(); ++idx) {
     entries.emplace_back("camera_param_" + std::to_string(idx),
@@ -1081,7 +1064,7 @@ std::string ReconFeatureConfigHash(
   for (std::size_t idx = 0; idx < image_paths.size(); ++idx) {
     const std::filesystem::path& path = image_paths[idx];
     const std::string prefix = "image_" + std::to_string(idx) + "_";
-    entries.emplace_back(prefix + "path", path.generic_string());
+    entries.emplace_back(prefix + "path", path.generic_u8string());
     entries.emplace_back(prefix + "size",
                          std::to_string(std::filesystem::file_size(path)));
     entries.emplace_back(
@@ -1108,18 +1091,15 @@ std::string ReconMatchingConfigHash(
        {"learned_execution_provider",
         std::to_string(static_cast<int>(options.learned_execution_provider))},
        {"learned_gpu_index", std::to_string(options.learned_gpu_index)},
-       {"learned_model_path", options.learned_matcher_model_path.generic_string()},
+       {"learned_model_path", options.learned_matcher_model_path.generic_u8string()},
        {"min_cosine_similarity", ConfigDouble(options.min_cosine_similarity)},
        {"lightglue_min_score", ConfigDouble(options.lightglue_min_score)},
        {"nearby_window", std::to_string(options.nearby_match_window)},
        {"nearby_ratio", ConfigDouble(options.nearby_match_ratio)}};
   if (!options.learned_matcher_model_path.empty() &&
       std::filesystem::exists(options.learned_matcher_model_path)) {
-    entries.emplace_back("learned_model_size", std::to_string(
-        std::filesystem::file_size(options.learned_matcher_model_path)));
-    entries.emplace_back("learned_model_mtime", std::to_string(
-        std::filesystem::last_write_time(options.learned_matcher_model_path)
-            .time_since_epoch().count()));
+    entries.emplace_back("learned_model_content",
+                         FileContentFingerprint(options.learned_matcher_model_path));
   }
   return StableConfigHash(entries);
 }
@@ -1129,7 +1109,7 @@ std::string ReconFrontendConfigHash(
     const std::string& matching_hash) {
   return StableConfigHash({
       {"stage", "geometry"},
-      {"algorithm_version", "recon_sfm_geometry_v11_guided_geometry"},
+      {"algorithm_version", "recon_sfm_geometry_v13_guided_postprocessing"},
       {"matching_hash", matching_hash},
       {"guided_matching", options.guided_matching ? "1" : "0"},
       {"guided_ratio", ConfigDouble(options.guided_match_ratio)},
@@ -1151,7 +1131,7 @@ std::string ReconSparseConfigHash(
         std::to_string(options.hierarchical_max_cluster_size)},
        {"hierarchical_overlap",
         std::to_string(options.hierarchical_overlap)},
-       {"input_model", options.input_model_path.generic_string()},
+       {"input_model", options.input_model_path.generic_u8string()},
        {"input_format", ColmapModelFormatToString(options.input_model_format)},
        {"output_format", ColmapModelFormatToString(options.output_model_format)},
        {"multiple_models", options.multiple_models ? "1" : "0"},
@@ -1177,6 +1157,14 @@ std::string ReconSparseConfigHash(
         ConfigDouble(options.position_prior_loss_scale)},
        {"position_prior_alignment_max_error",
         ConfigDouble(options.position_prior_alignment_max_error)}};
+  if (!options.input_model_path.empty()) {
+    entries.emplace_back("input_model_content",
+        ColmapModelFingerprint(options.input_model_path, options.input_model_format));
+  }
+  if (options.mapper_type == SfmMapperType::kHierarchical) {
+    entries.emplace_back("hierarchical_workers",
+                         std::to_string(options.hierarchical_num_workers));
+  }
   for (const auto& [name, value] : options.mapper_options) entries.emplace_back(name, value);
   for (const std::string& name : options.ba_refine_camera_param_names) {
     entries.emplace_back("ba_param_" + name, "1");
@@ -1276,8 +1264,8 @@ int ReconSfmController::Run(std::ostream& out) const {
         "Global and hierarchical mapping do not support continuing an input model");
   }
   LOG(INFO) << "SfM pipeline: images=" << image_paths.size()
-            << " image_path=" << image_dir.string()
-            << " output_path=" << output_dir.string()
+            << " image_path=" << image_dir.u8string()
+            << " output_path=" << output_dir.u8string()
             << " feature_backend="
             << (options.feature_extractor_type == FeatureExtractorType::kSift
                     ? std::string(SiftBackendName(
@@ -1308,7 +1296,7 @@ int ReconSfmController::Run(std::ostream& out) const {
   }
 
   const int cpu_threads = controllers::EffectiveFeatureExtractionThreads(options.matching_execution.num_threads);
-  const ScopedParallelThreads run_thread_scope(cpu_threads);
+  const parallel::ScopedNumThreads run_thread_scope(cpu_threads);
   const auto total_start = std::chrono::steady_clock::now();
 
   SfmCameraSetupOptions camera_options;
@@ -1397,7 +1385,8 @@ int ReconSfmController::Run(std::ostream& out) const {
                                         resolved_feature_backend))
                                   : std::string(FeatureExtractorTypeName(
                                         options.feature_extractor_type));
-  run_stats.cuda_sift_available = IsCudaSiftAvailable();
+  run_stats.cuda_sift_available =
+      IsCudaSiftAvailable(std::max(0, options.feature_execution.gpu_index));
   run_stats.cuda_matcher_available = IsCudaDescriptorMatcherAvailable();
   run_stats.onnx_cuda_available = IsOnnxCudaExecutionProviderAvailable();
   run_stats.learned_execution_provider =
@@ -1449,7 +1438,6 @@ int ReconSfmController::Run(std::ostream& out) const {
   out << "Feature cache hit: " << (feature_cache_hit ? 1 : 0) << "\n";
 
   DescriptorMatchingOptions matching_options;
-  parallel::setNumThreads(controllers::EffectiveFeatureExtractionThreads(options.matching_execution.num_threads));
   matching_options.backend = options.matcher_backend;
   matching_options.matcher_type = options.matcher_type;
   matching_options.max_ratio = options.max_ratio;
@@ -1552,7 +1540,8 @@ int ReconSfmController::Run(std::ostream& out) const {
         std::chrono::steady_clock::now() - geometry_start).count();
     if (options.guided_matching && options.matcher_type == FeatureMatcherType::kSiftBruteForce) {
       const auto rematching_start = std::chrono::steady_clock::now();
-      weak_pair_summary = RematchWeakImagePairs(cameras_by_image, weak_pair_options, &graph);
+      weak_pair_summary =
+          RematchWeakImagePairs(cameras_by_image, weak_pair_options, &graph, nullptr, image_ids);
       run_stats.weak_pair_rematching_seconds = std::chrono::duration<double>(
           std::chrono::steady_clock::now() - rematching_start).count();
       // Cold/warm diagnostics expose canonical raw; geometry keeps guided
@@ -1632,7 +1621,7 @@ int ReconSfmController::Run(std::ostream& out) const {
   mapping_options.registration_retry_max_reprojection_error_px =
       options.registration_retry_max_reprojection_error_px;
   ApplySfmMapperOptions(options.mapper_options, &mapping_options);
-  ScopedParallelThreads mapper_threads(mapping_options.num_threads <= 0 ? -1 : mapping_options.num_threads);
+  const parallel::ScopedNumThreads mapper_threads(mapping_options.num_threads);
   LOG(INFO) << "Mapper CPU threads=" << parallel::getNumThreads();
   RecoverMatchGraphRelativePoses(cameras_by_image, &graph);
   const auto mapping_start = std::chrono::steady_clock::now();
@@ -1649,11 +1638,7 @@ int ReconSfmController::Run(std::ostream& out) const {
   MultiModelMappingResult mapping_result;
   if (options.mapper_type == SfmMapperType::kGlobal) {
     GlobalMappingOptions global_options;
-    global_options.view_graph.min_num_inliers = 15;
-    global_options.view_graph.min_median_triangulation_angle_deg = 0.0;
-    global_options.triangulation = mapping_options.mapper.triangulation;
-    global_options.bundle_adjustment =
-        mapping_options.global_bundle_adjustment;
+    ApplyGlobalMappingRefinementOptions(mapping_options, &global_options);
     const GlobalMappingSummary global_summary =
         RunGlobalMapping(graph, global_options, &reconstruction);
     if (!global_summary.success) {
@@ -1669,6 +1654,8 @@ int ReconSfmController::Run(std::ostream& out) const {
         global_summary.triangulation;
     compatible_summary.global_bundle_adjustment =
         global_summary.bundle_adjustment;
+    compatible_summary.global_observation_filter =
+        global_summary.observation_filter;
     compatible_summary.message = global_summary.message;
     mapping_result.num_unregistered_images =
         reconstruction.Images().size() -
@@ -1876,7 +1863,7 @@ int ReconSfmController::Run(std::ostream& out) const {
       << ComputeReconstructionQualityStats(primary)
              .mean_reprojection_error
       << "\n"
-      << "Output: " << output_dir.string() << "\n";
+      << "Output: " << output_dir.u8string() << "\n";
   LOG(INFO) << "SfM complete: success=" << (summary.success ? 1 : 0)
             << " registered_images=" << summary.num_registered_images
             << " points3d=" << summary.num_points3d

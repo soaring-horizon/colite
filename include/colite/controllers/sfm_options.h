@@ -14,16 +14,26 @@
 
 #include "colite/matching/two_view_geometry_verifier.h"
 #include "colite/core/version.h"
+#include "colite/sfm/global_mapper.h"
 #include "colite/sfm/incremental_mapper.h"
 
 namespace colite::controllers {
 
 inline constexpr const char* kSfmMappingImplementationVersion =
-    "incremental_mapper_v72_growth_cadence";
+    "sfm_mapper_v77_projection_derivatives";
 
 inline std::string SfmMappingImplementationKey() {
   return std::string(kSfmMappingImplementationVersion) + ":pose_solver=" +
          std::string(PoseSolverBackend());
+}
+
+inline void ApplyGlobalMappingRefinementOptions(
+    const IncrementalMappingOptions& mapping,
+    GlobalMappingOptions* global) {
+  global->triangulation = mapping.mapper.triangulation;
+  global->bundle_adjustment = mapping.global_bundle_adjustment;
+  global->fixed_rotation_bundle_adjustment = mapping.global_bundle_adjustment;
+  global->observation_filter = mapping.global_observation_filter;
 }
 
 inline void WriteInitializationRefinements(
@@ -403,6 +413,7 @@ inline bool ApplySfmGeometryOption(const std::string& name,
   if (name == "--TwoViewGeometry.max_error") options->max_error_px = SfmDouble(value);
   else if (name == "--TwoViewGeometry.confidence") options->confidence = SfmDouble(value);
   else if (name == "--TwoViewGeometry.min_inlier_ratio") options->min_inlier_ratio = SfmDouble(value);
+  else if (name == "--TwoViewGeometry.min_verified_inlier_ratio") options->min_verified_inlier_ratio = SfmDouble(value);
   else if (name == "--TwoViewGeometry.min_num_inliers") options->min_num_inliers = SfmInt(value);
   else if (name == "--TwoViewGeometry.max_num_trials") options->max_num_iterations = SfmInt(value);
   else if (name == "--TwoViewGeometry.random_seed") options->random_seed = SfmInt(value);
@@ -431,6 +442,9 @@ inline std::string SfmGeometryKey(const TwoViewGeometryOptions& options) {
          << options.multiple_ignore_watermark << ',' << options.watermark_min_inlier_ratio << ','
          << options.watermark_border_size << ',' << options.watermark_detection_max_error << ','
          << options.filter_stationary_matches << ',' << options.stationary_matches_max_error << ',' << options.force_H_use;
+  if (options.min_verified_inlier_ratio > 0.0) {
+    stream << ",min_verified_inlier_ratio=" << options.min_verified_inlier_ratio;
+  }
   return stream.str();
 }
 

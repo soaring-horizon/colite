@@ -76,10 +76,13 @@ std::vector<ImagePair> GenerateSpatialPairs(
   if (max_num_neighbors == 0) {
     throw std::invalid_argument("spatial max_num_neighbors must be positive");
   }
+  if (!std::isfinite(max_distance)) {
+    throw std::invalid_argument("spatial max_distance must be finite");
+  }
   for (const Image& image : images) {
-    if (!image.prior_position.has_value()) {
+    if (!image.prior_position || !image.prior_position->allFinite()) {
       throw std::invalid_argument(
-          "spatial matching requires every image to have a prior position");
+          "spatial matching requires every image to have a finite prior position");
     }
   }
 
@@ -93,7 +96,7 @@ std::vector<ImagePair> GenerateSpatialPairs(
       }
       const double distance =
           (*images[i].prior_position - *images[j].prior_position).norm();
-      if (max_distance > 0.0 && distance > max_distance) {
+      if (!std::isfinite(distance) || (max_distance > 0.0 && distance > max_distance)) {
         continue;
       }
       neighbors.emplace_back(distance, j);
@@ -126,7 +129,8 @@ std::vector<ImagePair> GenerateTransitivePairs(
     adjacency[image.id];
   }
   for (const auto& [pair, geometry] : graph.verified_geometries) {
-    if (geometry.inlier_matches.empty()) {
+    if (!geometry.HasUsableCorrespondences() ||
+        adjacency.count(pair.image_id1) == 0 || adjacency.count(pair.image_id2) == 0) {
       continue;
     }
     adjacency[pair.image_id1].insert(pair.image_id2);

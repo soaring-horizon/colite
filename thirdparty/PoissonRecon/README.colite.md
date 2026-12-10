@@ -16,6 +16,8 @@ version or its notices.
 Colite integration changes expose a scoped thread-pool budget and clear command
 flags between embedded calls. The wrapper explicitly sets fullDepth for every
 invocation and serializes access to the upstream process-wide parser state.
+Windows file-backed streams use the user temporary directory and delete their
+scratch files when closed.
 
 The integration wrapper lives in `src/colite/mvs/meshing.cpp`. COLMAP is the
 behavioral reference for the command-line arguments passed to `PoissonRecon`

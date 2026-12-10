@@ -106,8 +106,25 @@ const TwoViewGeometry* FindVerifiedGeometry(const MatchGraph& graph,
   return it == graph.verified_geometries.end() ? nullptr : &it->second;
 }
 
-std::vector<MatchGraphEdge> FindVerifiedNeighbors(const MatchGraph& graph,
-                                                  ImageId image_id) {
+VerifiedNeighborIndex::VerifiedNeighborIndex(const MatchGraph& graph) {
+  for (const auto& [pair, geometry] : graph.verified_geometries) {
+    if (!IsUsableVerifiedGeometry(geometry)) continue;
+    neighbors_[pair.image_id1].push_back({pair, &geometry});
+    if (pair.image_id2 != pair.image_id1) {
+      neighbors_[pair.image_id2].push_back({pair, &geometry});
+    }
+  }
+}
+
+const std::vector<MatchGraphEdge>& VerifiedNeighborIndex::ForImage(
+    ImageId image_id) const {
+  static const std::vector<MatchGraphEdge> empty;
+  const auto it = neighbors_.find(image_id);
+  return it == neighbors_.end() ? empty : it->second;
+}
+
+std::vector<MatchGraphEdge> FindVerifiedNeighborsInPairOrder(
+    const MatchGraph& graph, ImageId image_id) {
   std::vector<MatchGraphEdge> edges;
   for (const auto& [pair, geometry] : graph.verified_geometries) {
     if ((pair.image_id1 == image_id || pair.image_id2 == image_id) &&
@@ -115,7 +132,12 @@ std::vector<MatchGraphEdge> FindVerifiedNeighbors(const MatchGraph& graph,
       edges.push_back({pair, &geometry});
     }
   }
+  return edges;
+}
 
+std::vector<MatchGraphEdge> FindVerifiedNeighbors(const MatchGraph& graph,
+                                                  ImageId image_id) {
+  auto edges = FindVerifiedNeighborsInPairOrder(graph, image_id);
   std::sort(edges.begin(), edges.end(),
             [](const MatchGraphEdge& lhs, const MatchGraphEdge& rhs) {
               if (lhs.NumInliers() != rhs.NumInliers()) {

@@ -8,7 +8,7 @@ $COLITE --help
 $COLITE <command> --help
 ```
 
-统一使用 `colite <command>`。少数命令同时生成独立可执行文件，但参数相同。所有示例输出到新的 `output/<功能>_<场景>_<日期>/`，不要写入构建目录。
+统一使用 `colite <command>`。少数命令同时生成独立可执行文件，但参数相同。所有示例输出到新的 `dev/output/<功能>_<场景>_<日期>/`，不要写入构建目录。
 
 ## 命令总览
 
@@ -89,7 +89,7 @@ SfM 同义旧参数和别名已经移除，不提供兼容层。标准参数直�
 ### 特征提取
 
 ```bash
-$COLITE feature_extractor --image_path data/building-18 \
+$COLITE feature_extractor --image_path dev/data/building-18 \
   --Colite.workspace_path "$OUT/workspace" \
   --ImageReader.camera_model SIMPLE_RADIAL --ImageReader.single_camera 1 \
   --FeatureExtraction.type SIFT --FeatureExtraction.num_threads 8 \
@@ -106,7 +106,7 @@ $COLITE feature_extractor --image_path data/building-18 \
 | `SiftExtraction.max_num_features` | 8192；只接受 SIFT。CPU VLFeat 按基础点整层保留；GPU 与 COLMAP 的 -tc2 一样在方向展开后再次按整层限额，边界层可使数量超过预算 |
 | `AlikedExtraction.max_num_features`、`min_score` | 2048 / 0.2；只接受 ALIKED |
 | `AlikedExtraction.n16rot_model_path`、`n32_model_path` | 本地 ONNX 路径，必须对应选定模型；没有自动下载默认 URI 的行为 |
-| `Colite.feature_extractor` | auto / vlsift / cvsift / cuda_opencv / cuda_vlfeat；auto 统一选择 CUDA VLFeat 或 CPU VLFeat |
+| `Colite.feature_extractor` | auto / vlsift / cvsift / cuda_opencv / cuda_vlfeat。自动模式在所选设备支持 CUDA 内存池时使用 CUDA VLFeat，否则使用 CPU VLFeat |
 | `FeatureExtraction.max_image_size` | 非正数按类型自动选择：SIFT 3200、ALIKED 1600；缩放提取后关键点回映原图，Camera 尺寸保持原始值 |
 | `FeatureExtraction.use_gpu`、`gpu_index` | CPU/GPU 选择；单设备整数，-1 自动选设备 0。多 GPU CSV 暂不支持 |
 | `SiftExtraction.first_octave`、`num_octaves`、`octave_resolution` | -1 / 4 / 3；first_octave 当前支持 -1 或 0 |
@@ -142,6 +142,7 @@ $COLITE sequential_matcher --Colite.workspace_path "$OUT/workspace" \
 | `FeatureMatching.guided_matching` | matcher 与 recon_sfm 统一默认 false；SIFT BF重搜索按E/F/H分派，E使用去畸变归一化坐标，H使用前向像素传递门限 |
 | `TwoViewGeometry.max_error`、`min_num_inliers`、`confidence`、`max_num_trials` | 4 px / 15 / 0.999 / 10000；min_num_inliers≥0，confidence∈[0,1]，max_num_trials≥100 |
 | `TwoViewGeometry.min_inlier_ratio`、`random_seed` | 0.25 / -1；前者是 RANSAC 试验预算先验，不是最终内点比例门槛；-1 随机，非负值固定种子 |
+| `TwoViewGeometry.min_verified_inlier_ratio` | 0；启用后按参与估计的匹配数验收选定 E/F/H 的最终内点比例，引导替换也须达到门槛。在对照 COLMAP 4.2.1 时使用对应的 `TwoViewGeometry.min_inlier_ratio`，并单独记录两端的试验预算。 |
 | `TwoViewGeometry.compute_relative_pose` | false；默认匹配不保存位姿/视差，由 mapper 按需恢复；true 时匹配阶段恢复 |
 | `TwoViewGeometry.detect_watermark`、`watermark_detection_max_error` | true / 4 px；检测边缘区域的平移模型，标为 WATERMARK 并排除建图 |
 | `TwoViewGeometry.filter_stationary_matches`、`stationary_matches_max_error` | false / 4 px；启用时在几何验证前移除位移≤门限的对应关系 |
@@ -173,7 +174,7 @@ $COLITE mapper --Colite.workspace_path "$OUT/workspace" --output_path "$OUT/spar
   --Mapper.ba_refine_focal_length 1 --Mapper.ba_refine_principal_point 0 \
   --Mapper.ba_refine_extra_params 1 --Colite.output_format both
 
-$COLITE recon_sfm --image_path data/building-18 --output_path "$OUT/sfm" \
+$COLITE recon_sfm --image_path dev/data/building-18 --output_path "$OUT/sfm" \
   --ImageReader.single_camera 1 --FeatureExtraction.type SIFT \
   --SiftExtraction.max_num_features 8192 --Colite.feature_extractor cuda_vlfeat \
   --FeatureMatching.type SIFT_BRUTEFORCE --FeatureMatching.use_gpu 1 \
@@ -408,10 +409,10 @@ MVS 使用共用的类型化参数表生成解析、help、默认值和阶段适
 ### 图像去畸变
 
 ```bash
-ROOT=output/mvs_single_building18_YYYYMMDD
+ROOT=dev/output/mvs_single_building18_YYYYMMDD
 $COLITE image_undistorter \
-  --image_path data/building-18 \
-  --input_path output/recon_sfm_building18_YYYYMMDD \
+  --image_path dev/data/building-18 \
+  --input_path dev/output/recon_sfm_building18_YYYYMMDD \
   --output_path "$ROOT" --output_type COLMAP \
   --max_image_size 1600 --num_threads 8
 ```
@@ -649,8 +650,8 @@ Poisson、Delaunay、纹理分别接受自身的 `*.num_threads`，不继承 Fus
 
 ```bash
 $COLITE recon_mvs \
-  --input_path output/recon_sfm_building18_YYYYMMDD \
-  --image_path data/building-18 --output_path output/recon_mvs_building18_YYYYMMDD \
+  --input_path dev/output/recon_sfm_building18_YYYYMMDD \
+  --image_path dev/data/building-18 --output_path dev/output/recon_mvs_building18_YYYYMMDD \
   --Colite.image_undistorter 1 --Colite.run_patch_match 1 --Colite.fuse_stereo 1 \
   --Colite.patch_match_backend cuda --PatchMatchStereo.geom_consistency 1 \
   --PatchMatchStereo.num_threads 8 --StereoFusion.num_threads 8 \
@@ -665,8 +666,8 @@ $COLITE recon_mvs \
 
 ```bash
 $COLITE recon_auto \
-  --image_path data/building-18 \
-  --output_path output/recon_auto_building18_YYYYMMDD \
+  --image_path dev/data/building-18 \
+  --output_path dev/output/recon_auto_building18_YYYYMMDD \
   --sfm.SiftExtraction.max_num_features 8192 \
   --mvs.Colite.patch_match_backend cuda \
   --mvs.PatchMatchStereo.num_iterations 3 \
@@ -683,8 +684,8 @@ $COLITE recon_auto \
 断点示例：
 
 ```bash
-$COLITE recon_auto --image_path data/building-18 --output_path "$OUT" --resume
-$COLITE recon_auto --image_path data/building-18 --output_path "$OUT" \
+$COLITE recon_auto --image_path dev/data/building-18 --output_path "$OUT" --resume
+$COLITE recon_auto --image_path dev/data/building-18 --output_path "$OUT" \
   --start_from stereo --stop_after fusion
 ```
 
@@ -702,9 +703,9 @@ $COLITE compare_colmap --reference_path converted --candidate_path converted \
 
 ```bash
 $COLITE compare_colmap \
-  --reference_path output/reference_colmap/sparse/0 \
-  --candidate_path output/recon_sfm_building18_YYYYMMDD \
-  --output_path output/compare_sfm_building18_YYYYMMDD
+  --reference_path dev/output/reference_colmap/sparse/0 \
+  --candidate_path dev/output/recon_sfm_building18_YYYYMMDD \
+  --output_path dev/output/compare_sfm_building18_YYYYMMDD
 ```
 
 输出 `summary.txt`、`image_diff.tsv`、`pose_diff.tsv`、`point_diff.tsv` 和 `pair_diff.tsv`。位姿先按共同相机中心估计 Sim(3)；独立模型点 ID 不可视为对应关系。
@@ -715,7 +716,7 @@ $COLITE compare_colmap \
 ```bash
 python3 scripts/check_colmap_model_interop.py \
   --colite "$COLITE" --colmap /path/to/colmap \
-  --output_path output/model_interop --input_path sparse/0
+  --output_path dev/output/model_interop --input_path sparse/0
 ```
 
 脚本独立解码 TXT/BIN，逐字段检查 `COLITE → COLMAP → COLITE`，保存模型、

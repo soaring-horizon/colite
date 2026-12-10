@@ -98,15 +98,18 @@ install(
   RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
 
-if(MSVC)
+if(WIN32)
   foreach(executable colite feature_extractor exhaustive_matcher sequential_matcher
       spatial_matcher vocab_tree_matcher transitive_matcher vocab_tree_builder
       mapper compare_colmap recon_sfm recon_mvs)
-    target_sources(${executable} PRIVATE "${PROJECT_SOURCE_DIR}/cmake/windows.manifest")
+    colite_embed_windows_manifest(${executable})
     target_sources(${executable} PRIVATE "${PROJECT_SOURCE_DIR}/cmake/windows_cli.rc")
     target_include_directories(${executable} PRIVATE "${PROJECT_SOURCE_DIR}/cmake")
     target_compile_definitions(${executable} PRIVATE COLITE_EXE_NAME="${executable}" COLITE_EXE_FILENAME="${executable}.exe")
   endforeach()
+endif()
+
+if(MSVC)
   target_compile_options(colite PRIVATE /W4)
   target_compile_options(feature_extractor PRIVATE /W4)
   target_compile_options(exhaustive_matcher PRIVATE /W4)

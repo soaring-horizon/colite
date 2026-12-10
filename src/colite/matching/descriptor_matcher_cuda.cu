@@ -4,7 +4,9 @@
 #include <cuda_runtime.h>
 #include <mma.h>
 
+#include <algorithm>
 #include <climits>
+#include <limits>
 #include <mutex>
 #include <map>
 #include <sstream>
@@ -12,6 +14,8 @@
 
 namespace colite::cuda_matcher {
 namespace {
+
+constexpr int kMaxGridRows = 65535;
 
 int& SelectedDevice() { static int device = 0; return device; }
 
@@ -30,6 +34,23 @@ void CheckCublas(cublasStatus_t status, const char* operation) {
   throw std::runtime_error(message.str());
 }
 
+class ScopedCudaDevice {
+ public:
+  explicit ScopedCudaDevice(int device) : device_(device) {
+    CheckCuda(cudaGetDevice(&previous_), "cudaGetDevice matcher");
+    if (previous_ != device_) CheckCuda(cudaSetDevice(device_), "cudaSetDevice matcher");
+  }
+  ~ScopedCudaDevice() {
+    if (previous_ != device_) cudaSetDevice(previous_);
+  }
+  ScopedCudaDevice(const ScopedCudaDevice&) = delete;
+  ScopedCudaDevice& operator=(const ScopedCudaDevice&) = delete;
+
+ private:
+  int device_;
+  int previous_ = 0;
+};
+
 class CudaDescriptorBuffer final : public DescriptorBuffer {
  public:
   CudaDescriptorBuffer(const std::uint8_t* descriptors,
@@ -38,8 +59,9 @@ class CudaDescriptorBuffer final : public DescriptorBuffer {
                        const float* keypoints_xy)
       : rows_(rows), columns_(columns) {
     CheckCuda(cudaGetDevice(&device_), "cudaGetDevice buffer");
-    if (rows < 0 || columns < 0) {
-      throw std::invalid_argument("Descriptor dimensions must be non-negative.");
+    if (rows < 0 || rows > INT_MAX - 255 || columns < 0 ||
+        columns > INT_MAX / (255 * 255)) {
+      throw std::invalid_argument("CUDA descriptor dimensions exceed the supported range.");
     }
     try {
       const std::size_t descriptor_bytes =
@@ -101,9 +123,14 @@ class CudaDescriptorBuffer final : public DescriptorBuffer {
   }
 
   ~CudaDescriptorBuffer() override {
-    cudaSetDevice(device_);
-    if (data_ != nullptr) cudaFree(data_);
+    if (data_ == nullptr) return;
+    int previous = 0;
+    if (cudaGetDevice(&previous) != cudaSuccess) return;
+    if (previous != device_ && cudaSetDevice(device_) != cudaSuccess) return;
+    cudaFree(data_);
+    if (previous != device_) cudaSetDevice(previous);
   }
+  int Device() const { return device_; }
   int Rows() const override { return rows_; }
   int PaddedRows() const { return (rows_ + 15) / 16 * 16; }
   int Columns() const override { return columns_; }
@@ -123,16 +150,30 @@ class CudaDescriptorBuffer final : public DescriptorBuffer {
   float* keypoints_xy_ = nullptr;
 };
 
+void CheckBufferDevices(const CudaDescriptorBuffer& first,
+                        const CudaDescriptorBuffer& second) {
+  if (first.Device() != SelectedDevice() || second.Device() != SelectedDevice()) {
+    throw std::invalid_argument("CUDA descriptor buffers must belong to FeatureMatching.gpu_index.");
+  }
+}
+
 template <typename T>
 void EnsureDeviceCapacity(T** data,
                           std::size_t* capacity,
                           const std::size_t required,
                           const char* operation) {
   if (required <= *capacity) return;
+  if (required > std::numeric_limits<std::size_t>::max() / sizeof(T)) {
+    throw std::length_error("CUDA descriptor matcher workspace size overflows.");
+  }
   T* replacement = nullptr;
   CheckCuda(cudaMalloc(&replacement, required * sizeof(T)), operation);
   if (*data != nullptr) {
-    CheckCuda(cudaFree(*data), "cudaFree replaced matcher workspace buffer");
+    const auto status = cudaFree(*data);
+    if (status != cudaSuccess) {
+      cudaFree(replacement);
+      CheckCuda(status, "cudaFree replaced matcher workspace buffer");
+    }
   }
   *data = replacement;
   *capacity = required;
@@ -208,8 +249,12 @@ class CudaMatcherWorkspace {
   void EnsureMutual(const std::size_t matrix_values,
                     const std::size_t forward_values,
                     const std::size_t backward_values) {
+    const auto tiles = (forward_values + 255) / 256;
+    if (tiles > kMaxGridRows) {
+      throw std::length_error("CUDA descriptor matcher row reduction exceeds the grid limit.");
+    }
     EnsureDeviceCapacity(&column_partials_, &column_partials_capacity_,
-        ((forward_values + 255) / 256) * backward_values, "cudaMalloc column partials");
+        tiles * backward_values, "cudaMalloc column partials");
     EnsureDeviceCapacity(&dot_matrix_, &dot_matrix_capacity_, matrix_values,
                          "cudaMalloc matcher dot matrix workspace");
     EnsureDeviceCapacity(&forward_output_, &forward_output_capacity_,
@@ -238,12 +283,16 @@ class CudaMatcherWorkspace {
                    const CudaDescriptorBuffer& train) {
     if (query.Columns() % 16 != 0) {
       const auto values = static_cast<std::size_t>(query.PaddedRows()) * train.PaddedRows();
-      ShortDotMatrixKernel<<<(values + 255) / 256, 256>>>(query.SignedData(), train.SignedData(),
+      const auto blocks = (values + 255) / 256;
+      if (blocks > INT_MAX) {
+        throw std::length_error("CUDA short descriptor dot matrix exceeds the grid limit.");
+      }
+      ShortDotMatrixKernel<<<static_cast<unsigned>(blocks), 256>>>(query.SignedData(), train.SignedData(),
           query.PaddedRows(), train.PaddedRows(), query.Columns(), dot_matrix_);
       CheckCuda(cudaGetLastError(), "CUDA short descriptor dots");
       return;
     }
-    if (tensor_dots_available_ && query.Columns() % 16 == 0) {
+    if (tensor_dots_available_ && (query.PaddedRows() + 31) / 32 <= kMaxGridRows) {
       const dim3 blocks((train.PaddedRows() + 31) / 32,
                         (query.PaddedRows() + 31) / 32);
       TensorDotMatrixKernel<<<blocks, 128>>>(query.SignedData(), train.SignedData(),
@@ -303,10 +352,10 @@ __global__ void FindBestKernel(const std::uint8_t* query,
   int best_dot = INT_MIN;
   int second_best_dot = INT_MIN;
   int best_idx = -1;
-  const std::uint8_t* query_row = query + query_idx * dimensions;
+  const std::uint8_t* query_row = query + static_cast<std::size_t>(query_idx) * dimensions;
   const int words = dimensions / 4;
   for (int train_idx = 0; train_idx < num_train; ++train_idx) {
-    const std::uint8_t* train_row = train + train_idx * dimensions;
+    const std::uint8_t* train_row = train + static_cast<std::size_t>(train_idx) * dimensions;
     unsigned int dot = 0;
     for (int word = lane; word < words; word += 32) {
       const unsigned int lhs =
@@ -471,12 +520,12 @@ __global__ void FindBestGuidedKernel(const std::uint8_t* query,
   int best_dot = -1;
   int second_best_dot = -1;
   int best_idx = -1;
-  const std::uint8_t* query_row = query + query_idx * dimensions;
+  const std::uint8_t* query_row = query + static_cast<std::size_t>(query_idx) * dimensions;
   const int words = dimensions / 4;
   for (int candidate_idx = candidate_offsets[query_idx];
        candidate_idx < candidate_offsets[query_idx + 1]; ++candidate_idx) {
     const int train_idx = candidate_indices[candidate_idx];
-    const std::uint8_t* train_row = train + train_idx * dimensions;
+    const std::uint8_t* train_row = train + static_cast<std::size_t>(train_idx) * dimensions;
     unsigned int dot = 0;
     for (int word = lane; word < words; word += 32) {
       const unsigned int lhs =
@@ -513,23 +562,27 @@ __global__ void MaskGuidedDotMatrixKernel(int* dots, int rows, int columns, int 
     const int* sums2, int dimensions, FundamentalMatrixF fundamental,
     float max_squared_error) {
   const int column = blockIdx.x * blockDim.x + threadIdx.x;
-  const int row = blockIdx.y;
-  if (column >= columns || row >= rows) return;
-  const float x = keypoints1[2 * row], y = keypoints1[2 * row + 1];
-  const float u = keypoints2[2 * column], v = keypoints2[2 * column + 1];
+  if (column >= columns) return;
+  const auto train_xy = static_cast<std::size_t>(column) * 2;
+  const float u = keypoints2[train_xy], v = keypoints2[train_xy + 1];
   const float* f = fundamental.data;
-  const float fx = f[0] * x + f[1] * y + f[2];
-  const float fy = f[3] * x + f[4] * y + f[5];
-  const float fz = f[6] * x + f[7] * y + f[8];
   const float ftx = f[0] * u + f[3] * v + f[6];
   const float fty = f[1] * u + f[4] * v + f[7];
-  const float residual = u * fx + v * fy + fz;
-  const float denominator = fx * fx + fy * fy + ftx * ftx + fty * fty;
-  const auto index = static_cast<std::size_t>(row) * matrix_stride + column;
-  if (denominator > 0 && isfinite(denominator) &&
-      residual * residual <= max_squared_error * denominator) {
-    dots[index] += 128 * (sums1[row] + sums2[column]) - dimensions * 128 * 128;
-  } else dots[index] = -1;
+  for (std::size_t row = blockIdx.y; row < static_cast<std::size_t>(rows); row += gridDim.y) {
+    const float x = keypoints1[2 * row], y = keypoints1[2 * row + 1];
+    const float fx = f[0] * x + f[1] * y + f[2];
+    const float fy = f[3] * x + f[4] * y + f[5];
+    const float fz = f[6] * x + f[7] * y + f[8];
+    const float residual = u * fx + v * fy + fz;
+    const float denominator = fx * fx + fy * fy + ftx * ftx + fty * fty;
+    const auto index = row * matrix_stride + column;
+    if (denominator > 0 && isfinite(denominator) &&
+        residual * residual <= max_squared_error * denominator) {
+      dots[index] += 128 * (sums1[row] + sums2[column]) - dimensions * 128 * 128;
+    } else {
+      dots[index] = -1;
+    }
+  }
 }
 
 std::mutex& RuntimeMutex() {
@@ -561,7 +614,7 @@ void ReleaseWorkspace() {
   auto& workspaces = RuntimeWorkspaces();
   const auto it = workspaces.find(SelectedDevice());
   if (it == workspaces.end()) return;
-  CheckCuda(cudaSetDevice(SelectedDevice()), "cudaSetDevice release matcher");
+  const ScopedCudaDevice device(SelectedDevice());
   // Match calls synchronously copy their results before releasing this mutex.
   // Descriptor buffers remain valid and a later match recreates the workspace.
   workspaces.erase(it);
@@ -584,7 +637,7 @@ std::unique_ptr<DescriptorBuffer> CreateBuffer(const std::uint8_t* descriptors,
         "CUDA descriptor matcher requires dimensions divisible by four.");
   }
   const std::lock_guard<std::mutex> lock(RuntimeMutex());
-  CheckCuda(cudaSetDevice(SelectedDevice()), "cudaSetDevice matcher");
+  const ScopedCudaDevice device(SelectedDevice());
   return std::make_unique<CudaDescriptorBuffer>(descriptors, rows, columns,
                                                 keypoints_xy);
 }
@@ -601,7 +654,8 @@ std::vector<BestMatch> FindBestMatches(const DescriptorBuffer& query_base,
   if (query->Rows() == 0 || train->Rows() == 0) return result;
 
   const std::lock_guard<std::mutex> lock(RuntimeMutex());
-  CheckCuda(cudaSetDevice(SelectedDevice()), "cudaSetDevice matcher");
+  CheckBufferDevices(*query, *train);
+  const ScopedCudaDevice device(SelectedDevice());
   CudaMatcherWorkspace& workspace = RuntimeWorkspace();
   workspace.EnsureGuided(/*offset_values=*/0, /*index_values=*/0,
                          result.size());
@@ -645,7 +699,8 @@ MutualBestMatches FindBestMatchesMutual(
       result.backward.size() * sizeof(BestMatch);
 
   const std::lock_guard<std::mutex> lock(RuntimeMutex());
-  CheckCuda(cudaSetDevice(SelectedDevice()), "cudaSetDevice matcher");
+  CheckBufferDevices(*features1, *features2);
+  const ScopedCudaDevice device(SelectedDevice());
   CudaMatcherWorkspace& workspace = RuntimeWorkspace();
   workspace.EnsureMutual(matrix_values, result.forward.size(),
                          result.backward.size());
@@ -716,7 +771,8 @@ std::vector<BestMatch> FindBestMatchesGuided(
   }
 
   const std::lock_guard<std::mutex> lock(RuntimeMutex());
-  CheckCuda(cudaSetDevice(SelectedDevice()), "cudaSetDevice matcher");
+  CheckBufferDevices(*query, *train);
+  const ScopedCudaDevice device(SelectedDevice());
   CudaMatcherWorkspace& workspace = RuntimeWorkspace();
   workspace.EnsureGuided(candidate_offsets.size(), candidate_indices.size(),
                          result.size());
@@ -788,14 +844,16 @@ MutualBestMatches FindBestMatchesGuidedFundamental(
   const std::size_t backward_bytes =
       result.backward.size() * sizeof(BestMatch);
   const std::lock_guard<std::mutex> lock(RuntimeMutex());
-  CheckCuda(cudaSetDevice(SelectedDevice()), "cudaSetDevice matcher");
+  CheckBufferDevices(*features1, *features2);
+  const ScopedCudaDevice device(SelectedDevice());
   CudaMatcherWorkspace& workspace = RuntimeWorkspace();
   workspace.EnsureMutual(matrix_values, result.forward.size(),
                          result.backward.size());
 
   workspace.ComputeDots(*features1, *features2);
   constexpr int kMaskThreads = 256;
-  const dim3 blocks((features2->Rows() + kMaskThreads - 1) / kMaskThreads, features1->Rows());
+  const dim3 blocks((features2->Rows() + kMaskThreads - 1) / kMaskThreads,
+                    std::min(features1->Rows(), kMaxGridRows));
   MaskGuidedDotMatrixKernel<<<blocks, kMaskThreads>>>(workspace.DotMatrix(),
       features1->Rows(), features2->Rows(), features2->PaddedRows(), features1->Keypoints(), features2->Keypoints(),
       features1->DescriptorSums(), features2->DescriptorSums(), features1->Columns(),

@@ -79,7 +79,7 @@ std::vector<std::string> AlgorithmArguments(
       result.push_back(argument);
     }
   }
-  result.push_back("@implementation=surface_tools_v11");
+  result.push_back("@implementation=surface_tools_v12");
   return result;
 }
 
@@ -307,7 +307,8 @@ std::vector<ModelImage> ReadModelImages(const std::filesystem::path& model_path,
   }
   for (const ModelImage& image : images) {
     if (load_pixels) {
-      textures->push_back(mvs::ReadMeshTextureView(image.view, image_path / image.name));
+      textures->push_back(mvs::ReadMeshTextureView(
+          image.view, image_path / std::filesystem::u8path(image.name)));
     }
   }
   return images;
@@ -358,6 +359,7 @@ int RunPoissonMesher(const std::vector<std::string>& argv,
     const auto options = ParseOptions<mvs::PoissonMeshingOptions>(args);
     StageSpec spec{"poisson_mesher", StageRoot(args, output), {input},
                    {output}, AlgorithmArguments(argv)};
+    spec.arguments.push_back("@implementation=poisson_mesher_v2");
     stage_result = RunStage(spec, ParseStageOptions(args), [&] {
       if (!mvs::PoissonMeshing(options, input, output)) {
         throw std::runtime_error("Poisson reconstruction failed");

@@ -659,6 +659,15 @@ double ComputeMedianTriangulationAngle(
   return angles[angles.size() / 2];
 }
 
+bool IsNonstationaryMatch(const FeatureSet& features1,
+                          const FeatureSet& features2,
+                          const FeatureMatch& match,
+                          double max_stationary_error) {
+  const auto& a = features1.keypoints[match.idx1];
+  const auto& b = features2.keypoints[match.idx2];
+  return std::hypot(double(a.x) - b.x, double(a.y) - b.y) > max_stationary_error;
+}
+
 bool DetectWatermark(const Camera& camera1, const Camera& camera2,
                      const FeatureSet& features1, const FeatureSet& features2,
                      const std::vector<FeatureMatch>& matches, const TwoViewGeometryOptions& options) {
@@ -705,7 +714,8 @@ bool DetectWatermark(const Camera& camera1, const Camera& camera2,
 void TwoViewGeometryOptions::Check() const {
   const auto ratio = [](double value) { return std::isfinite(value) && value >= 0 && value <= 1; };
   if (min_num_inliers < 0 || min_num_iterations < 0 || max_num_iterations < min_num_iterations ||
-      !ratio(confidence) || !ratio(min_inlier_ratio) || !ratio(min_E_F_inlier_ratio) ||
+      !ratio(confidence) || !ratio(min_inlier_ratio) || !ratio(min_verified_inlier_ratio) ||
+      !ratio(min_E_F_inlier_ratio) ||
       !ratio(max_H_inlier_ratio) || !ratio(watermark_min_inlier_ratio) || !ratio(watermark_border_size) ||
       random_seed < -1 || !std::isfinite(max_error_px) || max_error_px <= 0 ||
       !std::isfinite(watermark_detection_max_error) || watermark_detection_max_error <= 0 ||
@@ -761,8 +771,10 @@ TwoViewGeometry EstimateTwoViewGeometry(
   }
   if (options.filter_stationary_matches) {
     for (const auto& match : input_matches) {
-      const auto& a = features1.keypoints[match.idx1]; const auto& b = features2.keypoints[match.idx2];
-      if (std::hypot(double(a.x) - b.x, double(a.y) - b.y) > options.stationary_matches_max_error) filtered.push_back(match);
+      if (IsNonstationaryMatch(features1, features2, match,
+                               options.stationary_matches_max_error)) {
+        filtered.push_back(match);
+      }
     }
     matches = &filtered;
   }
@@ -829,12 +841,62 @@ TwoViewGeometry EstimateTwoViewGeometry(
   } else {
     geometry.type = TwoViewGeometry::Type::kDegenerate; return geometry;
   }
+  if (InlierRatio(inliers->size(), points.matches.size()) <
+      options.min_verified_inlier_ratio) {
+    geometry = {};
+    geometry.type = TwoViewGeometry::Type::kDegenerate;
+    return geometry;
+  }
   geometry.inlier_matches = MatchesFromInlierIndices(points.matches, *inliers);
   if (options.detect_watermark && DetectWatermark(camera1, camera2, features1, features2, geometry.inlier_matches, options)) {
     geometry.type = TwoViewGeometry::Type::kWatermark;
   }
   if (options.compute_relative_pose) EstimateTwoViewGeometryPose(camera1, features1, camera2, features2, &geometry);
   return geometry;
+}
+
+bool TryUpdateGuidedMatches(
+    const Camera& camera1, const FeatureSet& features1,
+    const Camera& camera2, const FeatureSet& features2,
+    const TwoViewGeometryOptions& options, std::size_t old_raw_match_count,
+    std::size_t min_inlier_gain, std::vector<FeatureMatch> guided_matches,
+    TwoViewGeometry* geometry) {
+  if (geometry == nullptr || !geometry->HasUsableCorrespondences()) return false;
+  const std::size_t old_count = geometry->inlier_matches.size();
+  const std::size_t guided_raw_count = guided_matches.size();
+  if (guided_raw_count < old_count ||
+      guided_raw_count - old_count < min_inlier_gain) return false;
+  options.Check();
+  guided_matches.erase(std::remove_if(guided_matches.begin(), guided_matches.end(),
+      [&](const FeatureMatch& match) {
+        return !IsValidFeatureIndex(match.idx1, features1) ||
+               !IsValidFeatureIndex(match.idx2, features2) ||
+               (options.filter_stationary_matches &&
+                !IsNonstationaryMatch(features1, features2, match,
+                                      options.stationary_matches_max_error));
+      }), guided_matches.end());
+  if (guided_matches.size() < old_count ||
+      guided_matches.size() - old_count < min_inlier_gain) return false;
+  const double old_ratio =
+      old_count / static_cast<double>(std::max(old_count, old_raw_match_count));
+  const double new_ratio = guided_matches.size() / static_cast<double>(guided_raw_count);
+  if (new_ratio < options.min_verified_inlier_ratio ||
+      new_ratio + 1e-12 < old_ratio ||
+      (options.detect_watermark &&
+       DetectWatermark(camera1, camera2, features1, features2, guided_matches, options))) {
+    return false;
+  }
+
+  TwoViewGeometry candidate = *geometry;
+  candidate.inlier_matches = std::move(guided_matches);
+  candidate.median_triangulation_angle = -1.0;
+  if (options.compute_relative_pose || candidate.cam2_from_cam1) {
+    const bool pose_available =
+        EstimateTwoViewGeometryPose(camera1, features1, camera2, features2, &candidate);
+    if (!pose_available && geometry->cam2_from_cam1) return false;
+  }
+  *geometry = std::move(candidate);
+  return true;
 }
 
 TwoViewGeometry EstimateCalibratedTwoViewGeometry(

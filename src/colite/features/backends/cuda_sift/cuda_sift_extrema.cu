@@ -118,12 +118,13 @@ __global__ void BuildExtremaMasksKernel(const float* dog,
                                         int totalPositions)
 {
     __shared__ int warpCounts[kWarpsPerBlock];
-    const int global = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    const size_t global = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const int plane = width * height;
     bool accepted = false;
-    if (global < totalPositions) {
-        const int layer = global / plane + 1;
-        const int pixel = global - (layer - 1) * plane;
+    if (global < static_cast<size_t>(totalPositions)) {
+        const int index = static_cast<int>(global);
+        const int layer = index / plane + 1;
+        const int pixel = index - (layer - 1) * plane;
         const int y = pixel / width;
         const int x = pixel - y * width;
         accepted = IsScaleSpaceExtremum<Traits>(dog, x, y, layer, width, height,
@@ -154,8 +155,9 @@ __global__ void ScatterCandidatesKernel(const unsigned int* warpMasks,
                                         int height,
                                         int totalPositions)
 {
-    const int global = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-    if (global >= totalPositions) return;
+    const size_t global = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (global >= static_cast<size_t>(totalPositions)) return;
+    const int index = static_cast<int>(global);
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const unsigned int* blockMasks = warpMasks +
@@ -174,8 +176,8 @@ __global__ void ScatterCandidatesKernel(const unsigned int* warpMasks,
     const int outputIndex = blockOffsets[blockIdx.x] + rank;
 
     const int plane = width * height;
-    const int layer = global / plane + 1;
-    const int pixel = global - (layer - 1) * plane;
+    const int layer = index / plane + 1;
+    const int pixel = index - (layer - 1) * plane;
     const int y = pixel / width;
     output.x[outputIndex] = pixel - y * width;
     output.y[outputIndex] = y;
@@ -291,14 +293,23 @@ __device__ bool RefineOpenCv(const float* dog,
             fabsf(offsetScale) < 0.5f) {
             break;
         }
-        currentX += static_cast<int>(lroundf(offsetX));
-        currentY += static_cast<int>(lroundf(offsetY));
-        currentLayer += static_cast<int>(lroundf(offsetScale));
-        if (currentLayer < 1 || currentLayer > octaveLayers ||
-            currentX < kOpenCvBorder || currentX >= width - kOpenCvBorder ||
-            currentY < kOpenCvBorder || currentY >= height - kOpenCvBorder) {
+        constexpr float kMaxStep = static_cast<float>(INT_MAX / 3);
+        if (!isfinite(offsetX) || !isfinite(offsetY) || !isfinite(offsetScale) ||
+            fabsf(offsetX) > kMaxStep || fabsf(offsetY) > kMaxStep ||
+            fabsf(offsetScale) > kMaxStep) {
             return false;
         }
+        const long long nextX = static_cast<long long>(currentX) + lroundf(offsetX);
+        const long long nextY = static_cast<long long>(currentY) + lroundf(offsetY);
+        const long long nextLayer = static_cast<long long>(currentLayer) + lroundf(offsetScale);
+        if (nextLayer < 1 || nextLayer > octaveLayers ||
+            nextX < kOpenCvBorder || nextX >= width - kOpenCvBorder ||
+            nextY < kOpenCvBorder || nextY >= height - kOpenCvBorder) {
+            return false;
+        }
+        currentX = static_cast<int>(nextX);
+        currentY = static_cast<int>(nextY);
+        currentLayer = static_cast<int>(nextLayer);
     }
     if (iteration >= kMaxRefinementSteps) return false;
 
@@ -519,11 +530,11 @@ ExtremaTestResult DetectExtrema(const float* dog,
                                 int octave)
 {
     if (dog == nullptr || width <= 0 || height <= 0 || octaveLayers <= 0 ||
-        dogLayers < octaveLayers + 2 || edgeThreshold <= 0.0f || sigma <= 0.0f) {
+        dogLayers < 2 || octaveLayers > dogLayers - 2 || edgeThreshold <= 0.0f || sigma <= 0.0f) {
         throw std::invalid_argument("Invalid CUDA SIFT extrema parameters");
     }
+    const int totalPositions = CheckedExtremaPositions(width, height, octaveLayers);
     const size_t dogCount = static_cast<size_t>(width) * height * dogLayers;
-    const int totalPositions = width * height * octaveLayers;
     const int blockCount = (totalPositions + kBlockSize - 1) / kBlockSize;
     const int warpMaskCount = blockCount * kWarpsPerBlock;
 
@@ -667,10 +678,10 @@ PipelineRefinedKeypoint* DetectExtremaDevice(const float* deviceDog,
     outputCount = 0;
     temporaryBytes = 0;
     if (deviceDog == nullptr || width <= 0 || height <= 0 || octaveLayers <= 0 ||
-        dogLayers < octaveLayers + 2) {
+        dogLayers < 2 || octaveLayers > dogLayers - 2) {
         throw std::invalid_argument("Invalid device extrema parameters");
     }
-    const int totalPositions = width * height * octaveLayers;
+    const int totalPositions = CheckedExtremaPositions(width, height, octaveLayers);
     const int blockCount = (totalPositions + kBlockSize - 1) / kBlockSize;
     const int warpMaskCount = blockCount * kWarpsPerBlock;
     unsigned int* warpMasks = nullptr;

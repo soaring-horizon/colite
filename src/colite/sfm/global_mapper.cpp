@@ -1,7 +1,7 @@
 #include "colite/sfm/global_mapper.h"
 
-#include <algorithm>
 #include <map>
+#include <set>
 #include <stdexcept>
 #include <vector>
 
@@ -31,6 +31,40 @@ void AccumulateTriangulation(const IncrementalTriangulatorSummary& source,
   target->num_filtered_points += source.num_filtered_points;
 }
 
+ImageId LargestComponentAnchor(
+    const std::vector<RelativePoseConstraint>& constraints) {
+  std::map<ImageId, std::vector<std::pair<ImageId, double>>> neighbors;
+  for (const auto& edge : constraints) {
+    neighbors[edge.image_id1].emplace_back(edge.image_id2, edge.weight);
+    neighbors[edge.image_id2].emplace_back(edge.image_id1, edge.weight);
+  }
+  std::set<ImageId> visited;
+  ImageId best_anchor = kInvalidImageId;
+  std::size_t best_size = 0;
+  double best_weight = 0.0;
+  for (const auto& entry : neighbors) {
+    const ImageId anchor = entry.first;
+    if (!visited.insert(anchor).second) continue;
+    std::vector<ImageId> component{anchor};
+    double weight = 0.0;
+    for (std::size_t idx = 0; idx < component.size(); ++idx) {
+      const auto image_id = component[idx];
+      for (const auto& [neighbor, edge_weight] : neighbors.at(image_id)) {
+        if (image_id < neighbor) weight += edge_weight;
+        if (visited.insert(neighbor).second) component.push_back(neighbor);
+      }
+    }
+    // Ties in size and weight retain the smallest image ID (map order).
+    if (component.size() > best_size ||
+        (component.size() == best_size && weight > best_weight)) {
+      best_size = component.size();
+      best_weight = weight;
+      best_anchor = anchor;
+    }
+  }
+  return best_anchor;
+}
+
 }  // namespace
 
 GlobalMappingSummary RunGlobalMapping(const MatchGraph& graph,
@@ -54,18 +88,7 @@ GlobalMappingSummary RunGlobalMapping(const MatchGraph& graph,
     summary.message = "View graph has no usable relative pose constraints";
     return summary;
   }
-  summary.anchor_image_id = std::min_element(
-      constraints.begin(), constraints.end(),
-      [](const RelativePoseConstraint& lhs,
-         const RelativePoseConstraint& rhs) {
-        return std::min(lhs.image_id1, lhs.image_id2) <
-               std::min(rhs.image_id1, rhs.image_id2);
-      })->image_id1;
-  for (const RelativePoseConstraint& constraint : constraints) {
-    summary.anchor_image_id =
-        std::min(summary.anchor_image_id,
-                 std::min(constraint.image_id1, constraint.image_id2));
-  }
+  summary.anchor_image_id = LargestComponentAnchor(constraints);
 
   std::map<ImageId, Eigen::Quaterniond> rotations;
   summary.rotation_averaging = EstimateGlobalRotations(

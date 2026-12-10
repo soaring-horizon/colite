@@ -150,19 +150,25 @@ void RetainCudaVlFeatLevels(const std::size_t maximum,
 
 }  // namespace
 
-bool IsCudaSiftAvailable() {
+bool IsCudaSiftAvailable(int cuda_device) {
   int device_count = 0;
-  const cudaError_t error = cudaGetDeviceCount(&device_count);
-  return error == cudaSuccess && device_count > 0;
+  if (cuda_device < 0 || cudaGetDeviceCount(&device_count) != cudaSuccess ||
+      cuda_device >= device_count) {
+    return false;
+  }
+  int memory_pools = 0;
+  return cudaDeviceGetAttribute(&memory_pools, cudaDevAttrMemoryPoolsSupported,
+                                cuda_device) == cudaSuccess && memory_pools != 0;
 }
 
 FeatureSet ExtractCudaSiftFeatures(const cv::Mat& image,
                                    const SiftExtractionOptions& options) {
-  if (!IsCudaSiftAvailable()) {
-    throw std::runtime_error("CUDA SIFT was built, but no CUDA device is available.");
+  if (!IsCudaSiftAvailable(options.cuda_device)) {
+    throw std::runtime_error("CUDA SIFT device " + std::to_string(options.cuda_device) +
+                             " is unavailable or does not support CUDA memory pools.");
   }
 
-  const SiftBackend backend = ResolveSiftBackend(options.backend);
+  const SiftBackend backend = ResolveSiftBackend(options.backend, options.cuda_device);
   const bool vlfeat_mode = backend == SiftBackend::kCudaVlSift;
   features::cuda::CudaSiftConfig config;
   config.mode = CudaMode(backend);

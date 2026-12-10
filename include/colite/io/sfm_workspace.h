@@ -66,6 +66,9 @@ WorkspaceCacheMetadata ReadWorkspaceCacheMetadata(
     const std::filesystem::path& workspace_path,
     const std::string& stage);
 
+// Hash an external stage input by content, including replacements with an unchanged size or mtime.
+std::string FileContentFingerprint(const std::filesystem::path& path);
+
 bool WorkspaceCacheIsValid(const std::filesystem::path& workspace_path,
                            const std::string& stage,
                            const std::string& config_hash);

@@ -4,7 +4,7 @@
 
 namespace colite {
 
-bool IsCudaSiftAvailable() { return false; }
+bool IsCudaSiftAvailable(int) { return false; }
 
 FeatureSet ExtractCudaSiftFeatures(const cv::Mat&,
                                    const SiftExtractionOptions&) {

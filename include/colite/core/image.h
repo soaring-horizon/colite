@@ -16,6 +16,7 @@ namespace colite {
 struct Image {
   ImageId id = kInvalidImageId;
   CameraId camera_id = kInvalidCameraId;
+  // Logical image name and optional filesystem path, encoded as UTF-8.
   std::string name;
   std::string file_path;
   // 图像的空间先验位置，通常来自 EXIF GPS、飞控记录或外部轨迹。

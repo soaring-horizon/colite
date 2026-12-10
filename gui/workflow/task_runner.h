@@ -1,10 +1,12 @@
 #pragma once
 #include <QFile>
+#include <QFutureWatcher>
 #include <QObject>
 #include <QProcess>
 #include <QTimer>
 #include <QLockFile>
 #include <QElapsedTimer>
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <vector>
@@ -13,10 +15,12 @@
 
 namespace colite::gui {
 struct Workflow;
+using ValidationCancelled = std::function<bool()>;
+
 struct TaskStep {
   QString title;
   QStringList arguments;
-  std::function<void()> validate;
+  std::function<void(const ValidationCancelled&)> validate;
   int stage = 0;
 };
 class TaskRunner : public QObject {
@@ -44,7 +48,7 @@ class TaskRunner : public QObject {
   State state() const { return state_; }
   int completed() const { return index_; }
   int total() const { return steps_.size(); }
-  bool validating() const { return validating_; }
+  bool validating() const { return validator_ != nullptr; }
   QString title() const;
   int currentStage() const { return index_ < steps_.size() ? steps_[index_].stage : 0; }
   bool containsStage(int stage) const;
@@ -70,8 +74,8 @@ class TaskRunner : public QObject {
   Project project_;
   QVector<TaskStep> steps_;
   int index_ = 0;
-  int generation_ = 0;
-  bool validating_ = false;
+  QFutureWatcher<QString>* validator_ = nullptr;
+  std::atomic<bool> cancelValidation_{false};
   bool persistState_ = false;
   State state_ = State::Idle;
   QString bridge_, control_, logPath_;

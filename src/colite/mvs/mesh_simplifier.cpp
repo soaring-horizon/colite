@@ -2,10 +2,13 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <locale>
 #include <queue>
 #include <map>
 #include <set>
@@ -143,7 +146,7 @@ CollapseCandidate MakeCandidate(int first, int second,
     const Eigen::Vector3d position = solver.solve(-quadric.topRightCorner<3, 1>());
     if (solver.info() == Eigen::Success && position.allFinite()) {
       const double error = QuadricError(quadric, position);
-      if (std::isfinite(error)) {
+      if (std::isfinite(error) && error <= candidate.error) {
         candidate.position = position;
         candidate.error = error;
       }
@@ -353,11 +356,7 @@ DenseTriangleMesh SimplifyMesh(const DenseTriangleMesh& mesh,
   }
   // A no-op ratio preserves vertex attributes and unreferenced vertices too.
   if (options.target_face_ratio == 1.0) return mesh;
-  struct ThreadBudget {
-    int previous = parallel::getNumThreads();
-    explicit ThreadBudget(int count) { parallel::setNumThreads(count); }
-    ~ThreadBudget() { parallel::setNumThreads(previous); }
-  } budget(options.num_threads);
+  const parallel::ScopedNumThreads budget(options.num_threads);
 
   std::vector<VertexState> vertices(mesh.vertices.size());
   for (std::size_t i = 0; i < mesh.vertices.size(); ++i) {
@@ -500,64 +499,85 @@ DenseTriangleMesh ReadDenseTriangleMeshPly(
   if (line != "ply") {
     throw std::runtime_error("Invalid PLY header: " + path.string());
   }
-  std::size_t num_vertices = 0;
-  std::size_t num_faces = 0;
   struct Property {
     bool list = false;
     std::string count_type;
     std::string value_type;
     std::string name;
   };
-  std::vector<Property> vertex_properties;
-  std::vector<Property> face_properties;
-  std::string element;
-  bool ascii = false;
-  bool binary_little_endian = false;
-  bool binary_big_endian = false;
+  struct Element {
+    std::string name;
+    std::size_t count = 0;
+    std::vector<Property> properties;
+  };
+  std::vector<Element> elements;
+  std::size_t num_vertices = 0;
+  std::string format;
+  std::string texture;
   bool end_header = false;
   while (std::getline(file, line)) {
     std::istringstream stream(line);
+    stream.imbue(std::locale::classic());
     std::string keyword;
     stream >> keyword;
     if (keyword == "comment") {
       std::string label;
       stream >> label;
       if (label == "TextureFile" && texture_file) {
-        std::getline(stream >> std::ws, *texture_file);
-        if (!texture_file->empty() && texture_file->back() == '\r') texture_file->pop_back();
+        if (!texture.empty()) {
+          throw std::runtime_error("Duplicate PLY texture reference");
+        }
+        std::getline(stream >> std::ws, texture);
+        const auto last = texture.find_last_not_of(" \t\r");
+        if (last == std::string::npos) {
+          throw std::runtime_error("Missing PLY texture name");
+        }
+        texture.resize(last + 1);
       }
     } else if (keyword == "format") {
-      std::string format;
-      stream >> format;
-      ascii = format == "ascii";
-      binary_little_endian = format == "binary_little_endian";
-      binary_big_endian = format == "binary_big_endian";
-    } else if (keyword == "element") {
-      std::size_t count = 0;
-      stream >> element >> count;
-      if (element == "vertex") {
-        num_vertices = count;
-      } else if (element == "face") {
-        num_faces = count;
+      std::string version;
+      if (!format.empty() || !(stream >> format >> version) || version != "1.0") {
+        throw std::runtime_error("Invalid PLY format declaration");
       }
-    } else if (keyword == "property" &&
-               (element == "vertex" || element == "face")) {
+    } else if (keyword == "element") {
+      Element entry;
+      std::string count;
+      if (!(stream >> entry.name >> count)) {
+        throw std::runtime_error("Invalid PLY element declaration");
+      }
+      const auto parsed =
+          std::from_chars(count.data(), count.data() + count.size(), entry.count);
+      if (parsed.ec != std::errc{} || parsed.ptr != count.data() + count.size() ||
+          entry.count > static_cast<std::size_t>(std::numeric_limits<int>::max()) ||
+          std::any_of(elements.begin(), elements.end(), [&](const Element& other) {
+            return other.name == entry.name;
+          })) {
+        throw std::runtime_error("Invalid PLY element: " + entry.name);
+      }
+      if (entry.name == "vertex") num_vertices = entry.count;
+      elements.push_back(std::move(entry));
+    } else if (keyword == "property") {
       Property property;
-      stream >> property.value_type;
+      if (elements.empty() || !(stream >> property.value_type)) {
+        throw std::runtime_error("Invalid PLY property declaration");
+      }
       if (property.value_type == "list") {
         property.list = true;
         stream >> property.count_type >> property.value_type >> property.name;
       } else {
         stream >> property.name;
       }
-      (element == "vertex" ? vertex_properties : face_properties)
-          .push_back(std::move(property));
+      if (!stream) throw std::runtime_error("Invalid PLY property declaration");
+      elements.back().properties.push_back(std::move(property));
     } else if (keyword == "end_header") {
       end_header = true;
       break;
     }
   }
-  if ((!ascii && !binary_little_endian && !binary_big_endian) || !end_header) {
+  const bool ascii = format == "ascii";
+  const bool binary_big_endian = format == "binary_big_endian";
+  if ((!ascii && !binary_big_endian && format != "binary_little_endian") ||
+      !end_header) {
     throw std::runtime_error("Unsupported PLY encoding.");
   }
   const auto type_size = [](const std::string& type) -> std::size_t {
@@ -571,7 +591,28 @@ DenseTriangleMesh ReadDenseTriangleMeshPly(
         type == "uint64") return 8;
     throw std::runtime_error("Unsupported PLY property type: " + type);
   };
-  const bool swap_bytes = binary_big_endian;
+  const auto integer_type = [](const std::string& type) {
+    return type != "float" && type != "float32" &&
+           type != "double" && type != "float64";
+  };
+  for (const Element& entry : elements) {
+    if (entry.count != 0 && entry.properties.empty()) {
+      throw std::runtime_error("PLY element has no properties: " + entry.name);
+    }
+    for (const auto& property : entry.properties) {
+      type_size(property.value_type);
+      if (property.list) {
+        type_size(property.count_type);
+        if (!integer_type(property.count_type)) {
+          throw std::runtime_error("PLY list count must have an integer type");
+        }
+      }
+    }
+  }
+  const std::uint16_t byte_order_probe = 1;
+  const bool host_little_endian =
+      *reinterpret_cast<const unsigned char*>(&byte_order_probe) == 1;
+  const bool swap_bytes = binary_big_endian == host_little_endian;
   const auto read_binary = [&](const std::string& type) -> double {
     std::array<unsigned char, 8> bytes{};
     const std::size_t size = type_size(type);
@@ -609,98 +650,110 @@ DenseTriangleMesh ReadDenseTriangleMeshPly(
     return static_cast<double>(value);
   };
   DenseTriangleMesh mesh;
-  mesh.vertices.resize(num_vertices);
-  for (FusedPoint& vertex : mesh.vertices) {
-    std::istringstream stream;
+  std::vector<Eigen::Vector2f> mesh_uvs;
+  std::istringstream ascii_record;
+  ascii_record.imbue(std::locale::classic());
+  const auto read_scalar = [&](const std::string& type) -> double {
+    double value = 0.0;
     if (ascii) {
-      if (!std::getline(file, line)) {
-        throw std::runtime_error("Unexpected end of PLY vertex data.");
+      if (!(ascii_record >> value)) {
+        throw std::runtime_error("Invalid PLY scalar or truncated record");
       }
-      stream.str(line);
-    }
-    for (const Property& property : vertex_properties) {
-      if (property.list) {
-        throw std::runtime_error("Unsupported vertex list property in PLY.");
-      }
-      double value = 0.0;
-      if (ascii) {
-        if (!(stream >> value)) throw std::runtime_error("Invalid PLY vertex data.");
-      } else {
-        value = read_binary(property.value_type);
-      }
-      if (property.name == "x") vertex.xyz.x() = value;
-      else if (property.name == "y") vertex.xyz.y() = value;
-      else if (property.name == "z") vertex.xyz.z() = value;
-      else if (property.name == "nx") vertex.normal.x() = static_cast<float>(value);
-      else if (property.name == "ny") vertex.normal.y() = static_cast<float>(value);
-      else if (property.name == "nz") vertex.normal.z() = static_cast<float>(value);
-      else if (property.name == "red")
-        vertex.color.x() = static_cast<std::uint8_t>(
-            std::clamp(value, 0.0, 255.0));
-      else if (property.name == "green")
-        vertex.color.y() = static_cast<std::uint8_t>(
-            std::clamp(value, 0.0, 255.0));
-      else if (property.name == "blue")
-        vertex.color.z() = static_cast<std::uint8_t>(
-            std::clamp(value, 0.0, 255.0));
-    }
-  }
-  mesh.triangles.reserve(num_faces);
-  for (std::size_t i = 0; i < num_faces; ++i) {
-    std::istringstream stream;
-    if (ascii) {
-      if (!std::getline(file, line)) {
-        throw std::runtime_error("Unexpected end of PLY face data.");
-      }
-      stream.str(line);
-    }
-    std::vector<int> indices;
-    std::vector<Eigen::Vector2f> uvs;
-    for (const Property& property : face_properties) {
-      if (!property.list) {
-        double ignored = 0.0;
-        if (ascii) stream >> ignored;
-        else ignored = read_binary(property.value_type);
-        (void)ignored;
-        continue;
-      }
-      std::size_t count = 0;
-      if (ascii) stream >> count;
-      else count = static_cast<std::size_t>(read_binary(property.count_type));
-      const bool is_indices = property.name == "vertex_indices" || property.name == "vertex_index";
-      const bool is_uv = property.name == "texcoord";
-      if ((is_indices && count != 3) || (is_uv && count != 6) ||
-          count > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
-        throw std::runtime_error("Invalid PLY face list length");
-      }
-      std::vector<double> values(count);
-      for (double& value : values) {
-        if (ascii) stream >> value;
-        else value = read_binary(property.value_type);
-        if (!std::isfinite(value) || (ascii && !stream)) throw std::runtime_error("Invalid PLY face value");
-      }
-      if (is_indices) {
-        for (const auto value : values) {
-          if (value < 0 || value >= num_vertices || value > std::numeric_limits<int>::max() || std::floor(value) != value) {
-            throw std::runtime_error("Invalid PLY vertex index");
-          }
-          indices.push_back(static_cast<int>(value));
-        }
-      } else if (is_uv) {
-        for (int corner = 0; corner < 3; ++corner) {
-          const Eigen::Vector2f uv(static_cast<float>(values[corner * 2]), static_cast<float>(values[corner * 2 + 1]));
-          if (!uv.allFinite()) throw std::runtime_error("Invalid PLY texture coordinate");
-          uvs.push_back(uv);
-        }
-      }
-    }
-    if (indices.size() == 3 && (!ascii || stream)) {
-      mesh.triangles.emplace_back(indices[0], indices[1], indices[2]);
-      if (face_uvs) face_uvs->insert(face_uvs->end(), uvs.begin(), uvs.end());
     } else {
-      throw std::runtime_error("Invalid triangular PLY face");
+      value = read_binary(type);
+    }
+    if (!std::isfinite(value)) {
+      throw std::runtime_error("Non-finite PLY value");
+    }
+    return value;
+  };
+  for (const Element& entry : elements) {
+    const bool is_vertex = entry.name == "vertex";
+    const bool is_face = entry.name == "face";
+    for (std::size_t i = 0; i < entry.count; ++i) {
+      if (ascii) {
+        if (!std::getline(file, line)) {
+          throw std::runtime_error("Unexpected end of PLY element data");
+        }
+        ascii_record.str(line);
+        ascii_record.clear();
+      }
+      FusedPoint vertex;
+      Eigen::Vector3i indices;
+      std::array<Eigen::Vector2f, 3> uvs;
+      bool has_indices = false;
+      bool has_uvs = false;
+      for (const Property& property : entry.properties) {
+        if (property.list) {
+          const double size = read_scalar(property.count_type);
+          if (size < 0 || size > std::numeric_limits<int>::max() ||
+              std::floor(size) != size) {
+            throw std::runtime_error("Invalid PLY list length");
+          }
+          const int count = static_cast<int>(size);
+          if (is_face && (property.name == "vertex_indices" ||
+                          property.name == "vertex_index")) {
+            if (count != 3 || has_indices || !integer_type(property.value_type)) {
+              throw std::runtime_error("Invalid triangular PLY face");
+            }
+            for (int corner = 0; corner < 3; ++corner) {
+              const double value = read_scalar(property.value_type);
+              if (value < 0 || value >= num_vertices || std::floor(value) != value) {
+                throw std::runtime_error("Invalid PLY vertex index");
+              }
+              indices[corner] = static_cast<int>(value);
+            }
+            has_indices = true;
+          } else if (is_face && property.name == "texcoord") {
+            if (count != 6 || has_uvs) {
+              throw std::runtime_error("Invalid PLY texture coordinate list");
+            }
+            for (auto& uv : uvs) {
+              for (int axis = 0; axis < 2; ++axis) {
+                const double value = read_scalar(property.value_type);
+                if (std::abs(value) > std::numeric_limits<float>::max()) {
+                  throw std::runtime_error("Invalid PLY texture coordinate");
+                }
+                uv[axis] = static_cast<float>(value);
+              }
+            }
+            has_uvs = true;
+          } else {
+            for (int j = 0; j < count; ++j) {
+              read_scalar(property.value_type);
+            }
+          }
+          continue;
+        }
+        const double value = read_scalar(property.value_type);
+        if (!is_vertex) continue;
+        if (property.name == "x") vertex.xyz.x() = value;
+        else if (property.name == "y") vertex.xyz.y() = value;
+        else if (property.name == "z") vertex.xyz.z() = value;
+        else if (property.name == "nx" || property.name == "ny" || property.name == "nz") {
+          if (std::abs(value) > std::numeric_limits<float>::max()) {
+            throw std::runtime_error("Invalid PLY normal");
+          }
+          vertex.normal[property.name[1] - 'x'] = static_cast<float>(value);
+        } else if (property.name == "red" || property.name == "green" ||
+                   property.name == "blue") {
+          const int channel = property.name == "red" ? 0 : property.name == "green" ? 1 : 2;
+          vertex.color[channel] = static_cast<std::uint8_t>(std::clamp(value, 0.0, 255.0));
+        }
+      }
+      if (ascii && !(ascii_record >> std::ws).eof()) {
+        throw std::runtime_error("Unexpected values at end of PLY record");
+      }
+      if (is_vertex) mesh.vertices.push_back(vertex);
+      if (is_face) {
+        if (!has_indices) throw std::runtime_error("PLY face has no vertex indices");
+        mesh.triangles.push_back(indices);
+        if (face_uvs && has_uvs) mesh_uvs.insert(mesh_uvs.end(), uvs.begin(), uvs.end());
+      }
     }
   }
+  if (face_uvs) *face_uvs = std::move(mesh_uvs);
+  if (texture_file) *texture_file = std::move(texture);
   return mesh;
 }
 

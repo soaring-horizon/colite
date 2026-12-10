@@ -32,6 +32,9 @@ DAMAGE.
 #include "FEMTree.h"
 #include "MyExceptions.h"
 #include "Array.h"
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 namespace PoissonRecon
 {
@@ -195,13 +198,28 @@ namespace PoissonRecon
 				{
 					if( !this->fp )
 					{
-						this->fp = std::tmpfile();
+						this->fp = _TemporaryFile();
 						_closeFile = true;
 						if( !this->fp ) MK_THROW( "Failed to open temporary file" );
 					}
 				}
 				~FileDescription( void ){ if( _closeFile ) fclose(fp); }
 			protected:
+				static FILE *_TemporaryFile( void )
+				{
+#ifdef _WIN32
+					wchar_t directory[MAX_PATH];
+					const DWORD length = GetTempPathW( MAX_PATH , directory );
+					if( !length || length>=MAX_PATH ) return nullptr;
+					wchar_t path[MAX_PATH];
+					if( !GetTempFileNameW( directory , L"clt" , 0 , path ) ) return nullptr;
+					FILE *file = _wfopen( path , L"w+bD" );
+					if( !file ) DeleteFileW( path );
+					return file;
+#else
+					return std::tmpfile();
+#endif
+				}
 #ifdef SHOW_WARNINGS
 #pragma message( "[WARNING] Probably can let the system handle closing the file" )
 #endif // SHOW_WARNINGS

@@ -1,7 +1,7 @@
 #include "main_window.h"
 
-#include <QImageReader>
 #include <QJsonDocument>
+#include <QProcess>
 #include <QSaveFile>
 #include <QtConcurrent>
 #include <cmath>
@@ -34,6 +34,32 @@ QWidget* panel() {
   p->setObjectName("panel");
   return p;
 }
+void openLocalResult(const QString& path) {
+#ifdef Q_OS_LINUX
+  if (qEnvironmentVariableIsSet("COLITE_GUI_PACKAGED")) {
+    auto environment = QProcessEnvironment::systemEnvironment();
+    environment.remove("COLITE_GUI_PACKAGED");
+    for (const QString& name : {QStringLiteral("LD_LIBRARY_PATH"),
+                                QStringLiteral("QT_PLUGIN_PATH"),
+                                QStringLiteral("QT_QPA_PLATFORM_PLUGIN_PATH"),
+                                QStringLiteral("QT_QPA_PLATFORM")}) {
+      const QString original_name = QStringLiteral("COLITE_PARENT_") + name;
+      const QString original = environment.value(original_name);
+      if (original.isEmpty()) environment.remove(name);
+      else environment.insert(name, original);
+      environment.remove(original_name);
+    }
+    QProcess opener;
+    opener.setProgram("xdg-open");
+    opener.setArguments({QFileInfo(path).absoluteFilePath()});
+    opener.setProcessEnvironment(environment);
+    opener.startDetached();
+    return;
+  }
+#endif
+  QDesktopServices::openUrl(QUrl::fromLocalFile(path));
+}
+
 QString sceneStamp(const QString& path, const QString& texture = {}) {
   QStringList files;
   if (QFileInfo(path).isDir()) {
@@ -59,8 +85,10 @@ MainWindow::MainWindow(QString recoveryRoot) : recovery_(std::move(recoveryRoot)
   connect(&thumbnailTimer_, &QTimer::timeout, this, &MainWindow::loadVisibleThumbnails);
   setWindowTitle("Colite");
   setMinimumSize(1080, 600);
-  const auto available = QGuiApplication::primaryScreen()->availableGeometry().size();
-  resize(QSize(1536, 1024).boundedTo(available - QSize(40, 60)));
+  const QSize preferred(1536, 1024);
+  const auto* screen = QGuiApplication::primaryScreen();
+  resize(screen ? preferred.boundedTo(screen->availableGeometry().size() - QSize(40, 60))
+                : preferred);
   auto* menus = new QMenuBar;
   menus->setNativeMenuBar(false); // Keep File/Export available without a desktop global-menu service.
   setMenuBar(menus);
@@ -86,7 +114,7 @@ MainWindow::MainWindow(QString recoveryRoot) : recovery_(std::move(recoveryRoot)
   file->addAction(tr("打开结果目录"), this, [this] {
     const auto path = project_.workDirectory.isEmpty() ? project_.workspace : project_.workDirectory;
     if (path.isEmpty() || !QFileInfo::exists(path)) { statusBar()->showMessage(tr("尚未生成计算结果"), 4000); return; }
-    QDesktopServices::openUrl(QUrl::fromLocalFile(path));
+    openLocalResult(path);
   });
   file->addAction(tr("项目数据…"), this, &MainWindow::editProject);
   file->addAction(tr("恢复未保存工程…"), this, &MainWindow::offerRecovery);
@@ -359,7 +387,7 @@ MainWindow::MainWindow(QString recoveryRoot) : recovery_(std::move(recoveryRoot)
   progress_->setValue(0);
   taskRow->addWidget(progress_);
   auto* openLog = action(tr("打开日志"), [this] {
-    if (!runner_.logPath().isEmpty()) QDesktopServices::openUrl(QUrl::fromLocalFile(runner_.logPath()));
+    if (!runner_.logPath().isEmpty()) openLocalResult(runner_.logPath());
   });
   openLog->setObjectName("openTaskLog");
   taskRow->addWidget(openLog);
@@ -429,7 +457,7 @@ MainWindow::MainWindow(QString recoveryRoot) : recovery_(std::move(recoveryRoot)
   followLog->setObjectName("followLog"); followLog->setChecked(true);
   logActions->addWidget(followLog); logActions->addStretch();
   auto* logFile = action(tr("打开文件"), [this] {
-    if (!runner_.logPath().isEmpty()) QDesktopServices::openUrl(QUrl::fromLocalFile(runner_.logPath()));
+    if (!runner_.logPath().isEmpty()) openLocalResult(runner_.logPath());
   });
   logFile->setObjectName("openLogFile"); logActions->addWidget(logFile);
   logLayout->addLayout(logActions); logLayout->addWidget(logs_, 1);
@@ -1222,10 +1250,7 @@ void MainWindow::loadVisibleThumbnails() {
     QMap<int, QImage> result;
     for (auto it = requested.begin(); it != requested.end(); ++it) {
       if (cancelled->load()) break;
-      QImageReader reader(it.value());
-      const auto size = reader.size();
-      if (size.isValid()) reader.setScaledSize(size.scaled(300, 200, Qt::KeepAspectRatio));
-      result[it.key()] = reader.read().scaled(300, 200, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+      result[it.key()] = readPhoto(it.value(), QSize(300, 200));
     }
     return result;
   }));
@@ -1677,7 +1702,7 @@ void colite::gui::MainWindow::refreshInspector() {
     c.title = image.name;
     c.subtitle = tr("图像");
     c.path = image.path;
-    const auto size = QImageReader(image.path).size();
+    const auto size = photoSize(image.path);
     row(tr("Image ID"), QString::number(image.id));
     row(tr("相机组"),
         image.camera ? QString("Camera %1").arg(image.camera) : tr("尚未分组"));

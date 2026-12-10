@@ -48,7 +48,7 @@ COLMAP 4.0 的 PatchMatch Stereo 使用 CUDA。Colite 提供 CPU 和 CUDA 路径
 将 `colite` 加入 PATH 后，用下面的命令运行完整 CPU 流程，将示例路径替换为自己的照片目录。Windows 可用 `colite.exe` 运行相同参数。用 `colite --capabilities` 查看当前构建有哪些可选算法和加速后端。
 
 ```bash
-colite recon_auto --image_path /path/to/photos --output_path output/example --mvs.Colite.patch_match_backend cpu --mesher poisson --simplify 1 --texture 1
+colite recon_auto --image_path /path/to/photos --output_path dev/output/example --mvs.Colite.patch_match_backend cpu --mesher poisson --simplify 1 --texture 1
 ```
 
 | 输出路径（相对于 `--output_path`） | 内容 |
