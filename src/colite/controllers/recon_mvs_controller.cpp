@@ -265,6 +265,8 @@ std::size_t UndistortWorkspaceImages(
   struct UndistortionGroup {
     std::vector<CameraId> camera_ids;
     std::vector<std::size_t> indices;
+    Camera target_camera;
+    double camera_setup_seconds = 0.0;
   };
   std::map<CameraGeometry, UndistortionGroup> groups;
   for (const auto& [camera_id, indices] : camera_jobs) {
@@ -274,53 +276,58 @@ std::size_t UndistortWorkspaceImages(
     group.indices.insert(group.indices.end(), indices.begin(), indices.end());
   }
 
-  std::size_t max_workers = 0;
-  double camera_setup_seconds = 0.0;
-  for (const auto& entry : groups) {
-    const auto& group = entry.second;
+  constexpr double kWorkerImageBudget = 768.0 * 1024 * 1024;
+  const std::size_t thread_budget = std::max<std::size_t>(1, cli_options.num_threads);
+  const auto decode = [&](ImageJob& job) {
+    const auto started = ControllerClock::now();
+    cv::Mat image = ReadImageWithExifOrientation(job.source, cv::IMREAD_COLOR);
+    if (image.empty()) {
+      throw std::runtime_error("Failed to read image for undistortion: " +
+                               job.source.u8string());
+    }
+    job.seconds[0] = elapsed(started);
+    return image;
+  };
+  const auto warp = [&](ImageJob& job, cv::Mat image,
+                        const mvs::ImageUndistorter& undistorter,
+                        cv::Size expected_size) {
+    const auto started = ControllerClock::now();
+    if (image.size() != expected_size) {
+      cv::resize(image, image, expected_size, 0.0, 0.0, cv::INTER_AREA);
+    }
+    cv::Mat warped = undistorter.Warp(image);
+    job.seconds[1] = elapsed(started);
+    job.valid_pixel_ratio = undistorter.ValidPixelRatio();
+    return warped;
+  };
+  const auto encode = [&](ImageJob& job, const cv::Mat& warped) {
+    const auto started = ControllerClock::now();
+    if (!WriteImageFile(job.destination, warped)) {
+      throw std::runtime_error("Failed to write undistorted image: " +
+                               job.destination.u8string());
+    }
+    job.seconds[2] = elapsed(started);
+  };
+  const auto process_group = [&](UndistortionGroup& group, std::size_t worker_limit) {
     const auto& indices = group.indices;
     const Camera& source_camera = original_cameras.at(group.camera_ids.front());
     const auto camera_setup_start = ControllerClock::now();
     const mvs::ImageUndistorter undistorter(source_camera, options);
-    camera_setup_seconds += elapsed(camera_setup_start);
-    const Camera& target_camera = undistorter.OutputCamera();
+    group.camera_setup_seconds = elapsed(camera_setup_start);
+    group.target_camera = undistorter.OutputCamera();
     const cv::Size expected_size(static_cast<int>(source_camera.width),
                                  static_cast<int>(source_camera.height));
-    // Keep one camera's map resident. Estimate per-worker image/scratch
-    // buffers from the model dimensions before dispatching decode and warp.
-    constexpr double kWorkerImageBudget = 768.0 * 1024 * 1024;
     const double source_pixels =
         static_cast<double>(source_camera.width) * source_camera.height;
     const double target_pixels =
-        static_cast<double>(target_camera.width) * target_camera.height;
+        static_cast<double>(group.target_camera.width) * group.target_camera.height;
     const double bytes_per_worker = 4.0 * (2 * source_pixels + target_pixels);
     const auto memory_workers = static_cast<std::size_t>(
         std::max(1.0, std::floor(kWorkerImageBudget / bytes_per_worker)));
-    const auto workers = std::min({std::max<std::size_t>(1, cli_options.num_threads),
-                                   indices.size(), memory_workers});
-    max_workers = std::max(max_workers, workers);
+    const auto workers = std::min({worker_limit, indices.size(), memory_workers});
     const auto process_image = [&](std::size_t index) {
       auto& job = jobs[index];
-      auto started = ControllerClock::now();
-      cv::Mat image = ReadImageWithExifOrientation(job.source, cv::IMREAD_COLOR);
-      if (image.empty()) {
-        throw std::runtime_error("Failed to read image for undistortion: " +
-                                 job.source.u8string());
-      }
-      job.seconds[0] = elapsed(started);
-      started = ControllerClock::now();
-      if (image.size() != expected_size) {
-        cv::resize(image, image, expected_size, 0.0, 0.0, cv::INTER_AREA);
-      }
-      const cv::Mat warped = undistorter.Warp(image);
-      job.seconds[1] = elapsed(started);
-      started = ControllerClock::now();
-      if (!WriteImageFile(job.destination, warped)) {
-        throw std::runtime_error("Failed to write undistorted image: " +
-                                 job.destination.u8string());
-      }
-      job.seconds[2] = elapsed(started);
-      job.valid_pixel_ratio = undistorter.ValidPixelRatio();
+      encode(job, warp(job, decode(job), undistorter, expected_size));
     };
     if (workers == 1) {
       for (const auto index : indices) process_image(index);
@@ -334,8 +341,86 @@ std::size_t UndistortWorkspaceImages(
         }
       }, static_cast<double>(workers));
     }
+    return workers;
+  };
+
+  // Keep one camera's map resident even in a batch. A strong reduction can
+  // allocate maps and remap scratch at source resolution.
+  const auto estimate_batch_bytes = [&](const Camera& camera) {
+    const auto scale = std::ldexp(std::max(1.0, options.max_scale),
+                                  -static_cast<int>(options.resolution_level));
+    double target_width = std::max(1.0, std::ceil(camera.width * scale));
+    double target_height = std::max(1.0, std::ceil(camera.height * scale));
+    if (options.max_image_size > 0) {
+      target_width = std::min(target_width, static_cast<double>(options.max_image_size));
+      target_height = std::min(target_height, static_cast<double>(options.max_image_size));
+    }
+    const double source_pixels = static_cast<double>(camera.width) * camera.height;
+    const double target_pixels = target_width * target_height;
+    const double warp_pixels = std::max(source_pixels, target_pixels);
+    const double map_bytes = GetCameraModelSpec(camera.model_id).distortion_idxs.empty()
+                                 ? 0.0 : 9.0 * warp_pixels;
+    return std::pair{8.0 * warp_pixels,
+                     map_bytes + 4.0 * (source_pixels + warp_pixels + target_pixels)};
+  };
+  std::size_t max_workers = 0;
+  std::size_t max_codec_batch = 0;
+  std::vector<UndistortionGroup*> batch;
+  batch.reserve(std::min(thread_budget, groups.size()));
+  for (auto it = groups.begin(); it != groups.end();) {
+    if (thread_budget == 1 || it->second.indices.size() != 1) {
+      max_workers = std::max(max_workers, process_group(it->second, thread_budget));
+      ++it;
+      continue;
+    }
+    batch.clear();
+    double image_bytes = 0.0;
+    double scratch_bytes = 0.0;
+    while (it != groups.end() && it->second.indices.size() == 1 &&
+           batch.size() < thread_budget) {
+      const auto [image, scratch] =
+          estimate_batch_bytes(original_cameras.at(it->second.camera_ids.front()));
+      const double peak_scratch = std::max(scratch_bytes, scratch);
+      if (!batch.empty() && image_bytes + image + peak_scratch > kWorkerImageBudget) break;
+      batch.push_back(&it->second);
+      image_bytes += image;
+      scratch_bytes = peak_scratch;
+      ++it;
+    }
+    max_workers = std::max(max_workers, batch.size());
+    if (batch.size() == 1) {
+      process_group(*batch.front(), 1);
+      continue;
+    }
+    max_codec_batch = std::max(max_codec_batch, batch.size());
+    std::vector<cv::Mat> images(batch.size());
+    const auto codec_jobs = [&](const auto& operation) {
+      cv::parallel_for_(cv::Range(0, static_cast<int>(batch.size())),
+                        [&](const cv::Range& range) {
+        for (int i = range.start; i < range.end; ++i) {
+          operation(jobs[batch[i]->indices.front()], images[i]);
+        }
+      }, static_cast<double>(batch.size()));
+    };
+    codec_jobs([&](ImageJob& job, cv::Mat& image) { image = decode(job); });
+    for (std::size_t i = 0; i < batch.size(); ++i) {
+      auto& group = *batch[i];
+      const Camera& camera = original_cameras.at(group.camera_ids.front());
+      const auto started = ControllerClock::now();
+      const mvs::ImageUndistorter undistorter(camera, options);
+      group.camera_setup_seconds = elapsed(started);
+      group.target_camera = undistorter.OutputCamera();
+      images[i] = warp(jobs[group.indices.front()], std::move(images[i]),
+                       undistorter, cv::Size(camera.width, camera.height));
+    }
+    codec_jobs([&](ImageJob& job, const cv::Mat& image) { encode(job, image); });
+  }
+  double camera_setup_seconds = 0.0;
+  for (const auto& entry : groups) {
+    const auto& group = entry.second;
+    camera_setup_seconds += group.camera_setup_seconds;
     for (const CameraId camera_id : group.camera_ids) {
-      Camera camera = target_camera;
+      Camera camera = group.target_camera;
       camera.id = camera_id;
       camera.has_prior_focal_length = original_cameras.at(camera_id).has_prior_focal_length;
       reconstruction->GetCamera(camera_id) = std::move(camera);
@@ -380,6 +465,7 @@ std::size_t UndistortWorkspaceImages(
   }
   if (!patch_match || !fusion) throw std::runtime_error("Failed to write stereo workspace configuration");
   LOG(INFO) << "Undistortion: max_image_workers=" << max_workers
+            << " max_codec_batch=" << max_codec_batch
             << " cameras=" << camera_jobs.size()
             << " unique_camera_geometries=" << groups.size()
             << " camera_setup_seconds=" << camera_setup_seconds
