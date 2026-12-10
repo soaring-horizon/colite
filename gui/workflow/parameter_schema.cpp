@@ -157,6 +157,7 @@ const QVector<ParameterSpec>& parameterSpecs() {
     add(4,"PatchMatchStereo.window_radius","匹配窗口半径","5",K::Integer,true,"",1,32);
     add(4,"PatchMatchStereo.filter_min_ncc","最小 NCC 相似度","0.1",K::Number,true,"",-1,1);
     add(4,"PatchMatchStereo.filter_min_num_consistent","最少一致源图数量","2",K::Integer,true,"",0,100000);
+    add(4,"PatchMatchStereo.filter_geom_consistency_max_cost","几何过滤最大往返误差（像素）","1",K::Number,true,"",0,10000);
     add(4,"StereoFusion.max_reproj_error","融合最大重投影误差（像素）","2",K::Number,true,"",0.001,10000);
     add(4,"StereoFusion.max_depth_error","融合最大相对深度误差","0.01",K::Number,true,"",0.000001,10);
     add(4,"StereoFusion.max_normal_error","融合最大法线夹角（°）","10",K::Number,true,"",0,180);

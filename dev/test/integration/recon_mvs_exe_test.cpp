@@ -1109,6 +1109,13 @@ TEST(ReconMvsExeTest, PipelineInvalidatesOwnedPhotometricMapsWhenInputsOrParamet
   command.insert(command.end(), {"--StereoFusion.max_depth_error", "0.02"});
   ASSERT_EQ(RunFixtureReconMvs(command, out, err), 0) << err.str();
   EXPECT_TRUE(reused());
+  const auto photo = root / "stereo/depth_maps/image1.jpg.photometric.bin";
+  const auto photo_time = std::filesystem::last_write_time(photo);
+  command.insert(command.end(), {"--PatchMatchStereo.filter_geom_consistency_max_cost", "2",
+                                 "--PatchMatchStereo.filter_min_num_consistent", "1"});
+  ASSERT_EQ(RunFixtureReconMvs(command, out, err), 0) << err.str();
+  EXPECT_TRUE(reused());
+  EXPECT_EQ(std::filesystem::last_write_time(photo), photo_time);
   auto standalone = command;
   standalone.front() = "patch_match_stereo";
   for (const auto& name : {"--Colite.run_patch_match", "--StereoFusion.max_depth_error"}) {

@@ -110,15 +110,20 @@ std::string PhotometricCacheKey(const ReconMvsControllerOptions& options,
   PHOTO_OPTION(patch_match_max_num_aggregated_costs);
   PHOTO_OPTION(patch_match_propagation_schedule);
   PHOTO_OPTION(patch_match_checkerboard_rounds);
-  PHOTO_OPTION(patch_match_geometric_refinement_iterations);
   PHOTO_OPTION(refine_normals_from_depth);
   PHOTO_OPTION(normal_refinement_max_relative_depth_difference);
-  PHOTO_OPTION(filter_photometric_max_cost);
-  PHOTO_OPTION(patch_match_filter);
-  PHOTO_OPTION(patch_match_filter_min_ncc);
-  PHOTO_OPTION(patch_match_filter_min_triangulation_angle_degrees);
-  PHOTO_OPTION(patch_match_filter_min_num_consistent);
-  PHOTO_OPTION(patch_match_filter_geom_consistency_max_cost);
+  // The initial pass is unfiltered when geometric refinement will run.
+  // Refinement-only changes must not invalidate those initial maps.
+  if (options.patch_match_geometric_refinement_iterations == 0) {
+    if (options.filter_photometric_max_cost >= 0.0F) {
+      PHOTO_OPTION(filter_photometric_max_cost);
+    }
+    if (options.patch_match_filter) {
+      PHOTO_OPTION(patch_match_filter_min_ncc);
+      PHOTO_OPTION(patch_match_filter_min_triangulation_angle_degrees);
+      PHOTO_OPTION(patch_match_filter_min_num_consistent);
+    }
+  }
 #undef PHOTO_OPTION
   std::vector<std::pair<std::string, std::string>> entries{
       {"implementation", mvs::kPatchMatchImplementationVersion},
