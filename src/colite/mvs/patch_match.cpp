@@ -2003,13 +2003,19 @@ std::optional<Eigen::Vector2f> ProjectDepthToSourcePixel(
   }
 }
 
-std::optional<Eigen::Vector2f> ProjectPlaneToSourcePixel(
+namespace {
+
+struct PlaneProjection {
+  Eigen::Vector3d normal;
+  double numerator;
+  Pose3 world_from_reference;
+};
+
+std::optional<PlaneProjection> PreparePlaneProjection(
     const PatchMatchView& reference_view,
-    const PatchMatchView& source_view,
     const Eigen::Vector2f& reference_center_xy,
     float center_depth,
-    const Eigen::Vector3f& reference_normal,
-    const Eigen::Vector2f& sample_xy) {
+    const Eigen::Vector3f& reference_normal) {
   if (!std::isfinite(center_depth) || center_depth <= 0.0F ||
       !reference_normal.allFinite() ||
       reference_normal.squaredNorm() <= 0.0F) {
@@ -2020,23 +2026,35 @@ std::optional<Eigen::Vector2f> ProjectPlaneToSourcePixel(
     const Eigen::Vector3d center_reference = UnprojectPixel(
         reference_view.camera, reference_center_xy.cast<double>(),
         static_cast<double>(center_depth));
-    const Eigen::Vector3d sample_ray = UnprojectPixel(
-        reference_view.camera, sample_xy.cast<double>(), 1.0);
     const Eigen::Vector3d normal =
         reference_normal.cast<double>().normalized();
-    const double numerator = normal.dot(center_reference);
-    const double denominator = normal.dot(sample_ray);
+    return PlaneProjection{normal, normal.dot(center_reference),
+                           reference_view.cam_from_world.Inverse()};
+  } catch (const std::exception&) {
+    return std::nullopt;
+  }
+}
+
+std::optional<Eigen::Vector2f> ProjectPlaneSample(
+    const PatchMatchView& reference_view,
+    const PatchMatchView& source_view,
+    const PlaneProjection& plane,
+    const Eigen::Vector2f& sample_xy) {
+  try {
+    const Eigen::Vector3d sample_ray = UnprojectPixel(
+        reference_view.camera, sample_xy.cast<double>(), 1.0);
+    const double denominator = plane.normal.dot(sample_ray);
     if (std::abs(denominator) < 1e-12) {
       return std::nullopt;
     }
-    const double ray_depth = numerator / denominator;
+    const double ray_depth = plane.numerator / denominator;
     if (!std::isfinite(ray_depth) || ray_depth <= 0.0) {
       return std::nullopt;
     }
 
     const Eigen::Vector3d point_reference = sample_ray * ray_depth;
     const Eigen::Vector3d point_world =
-        reference_view.cam_from_world.Inverse().TransformPoint(point_reference);
+        plane.world_from_reference.TransformPoint(point_reference);
     const Eigen::Vector3d point_source =
         source_view.cam_from_world.TransformPoint(point_world);
     if (point_source.z() <= 0.0) {
@@ -2046,6 +2064,21 @@ std::optional<Eigen::Vector2f> ProjectPlaneToSourcePixel(
   } catch (const std::exception&) {
     return std::nullopt;
   }
+}
+
+}  // namespace
+
+std::optional<Eigen::Vector2f> ProjectPlaneToSourcePixel(
+    const PatchMatchView& reference_view,
+    const PatchMatchView& source_view,
+    const Eigen::Vector2f& reference_center_xy,
+    float center_depth,
+    const Eigen::Vector3f& reference_normal,
+    const Eigen::Vector2f& sample_xy) {
+  const auto plane = PreparePlaneProjection(reference_view, reference_center_xy,
+                                            center_depth, reference_normal);
+  if (!plane) return std::nullopt;
+  return ProjectPlaneSample(reference_view, source_view, *plane, sample_xy);
 }
 
 std::optional<float> ComputeSourceDepthSignedRelativeError(
@@ -2256,6 +2289,9 @@ PatchMatchCost ComputePlaneHypothesisCost(
   if (!reference_center.has_value()) {
     return InvalidCost(options);
   }
+  const auto plane = PreparePlaneProjection(reference_view, reference_xy, depth,
+                                            reference_normal);
+  if (!plane) return InvalidCost(options);
   const int radius = options.window_radius;
   for (int dy = -radius; dy <= radius; dy += options.window_step) {
     for (int dx = -radius; dx <= radius; dx += options.window_step) {
@@ -2263,8 +2299,7 @@ PatchMatchCost ComputePlaneHypothesisCost(
           reference_xy + Eigen::Vector2f(static_cast<float>(dx),
                                          static_cast<float>(dy));
       const std::optional<Eigen::Vector2f> source_xy =
-          ProjectPlaneToSourcePixel(reference_view, source_view, reference_xy,
-                                    depth, reference_normal, sample_xy);
+          ProjectPlaneSample(reference_view, source_view, *plane, sample_xy);
       if (!source_xy.has_value()) {
         return InvalidCost(options);
       }
@@ -3747,6 +3782,7 @@ void FilterPatchMatchStereoResult(
       if (valid_normal && normal.cast<double>().dot(*point_camera) > 0) normal = -normal;
       const Eigen::Vector3d world_normal = rotation * normal.cast<double>();
       for (std::size_t source = 0; valid_normal && source < source_views.size(); ++source) {
+        if (probabilities->at(source).Get(row, col) < min_probability) continue;
         const Eigen::Vector3d ray = source_centers[source] - point_world;
         if (CosineBetween(center - point_world, ray) > min_cosine ||
             world_normal.dot(ray) <= 0.0) continue;
@@ -3760,7 +3796,7 @@ void FilterPatchMatchStereoResult(
         const auto photo = ComputePlaneHypothesisCost(
             reference_view, source_views[source], reference_image,
             source_images[source], xy, depth, normal, pure_cost, nullptr);
-        if (photo.valid && probabilities->at(source).Get(row, col) >= min_probability) {
+        if (photo.valid) {
           ids.push_back(source_views[source].image_id);
         }
       }
